@@ -11,17 +11,26 @@
 
 上游：
 ```
-# 优化移动盘索引恢复和磁盘监视稳定性
-# 修复无效即时结果和网址进入文件类型筛选
-# 优化菜单圆角与重复分组显示
+# 修复 FAT32/exFAT 移动盘因文件变化频繁重写整个索引
+# 保留磁盘扫描期间发生的文件变化，避免漏索引
+# 修复空闲压缩失败、快照保存失败和交接失败后的索引恢复
+# 隔离不可用索引，避免影响搜索、目录浏览、元数据和最近文件
+# 修复磁盘停止、重启和日志恢复时漏掉必要的重建
+# 修复锁定磁盘恢复可读后没有重新开始索引
+# 修复 USN 元数据读取失败后反复重放同一批变化
+# 优化网络共享中断、目录读取失败时的索引保留和磁盘监视稳定性
+# 修复即时结果和网址错误进入文件类型筛选
+# 修复菜单重复分组显示
+# 优化原生菜单圆角
 # 优化搜索框 Logo 状态显示
-+ LocalSend 支持直接粘贴文件、文件夹和图片
++ LocalSend 支持直接粘贴文件、文件夹和图片，无需生成临时文件
 ```
 
 本fork：
 ```
 # 优化开机和睡眠恢复后的搜索流畅度
 # 修复开机偶尔出现常驻内联搜索框
+# 将图片型 PDF 的无文字提取结果从警告降为普通记录
 + 右键类型文字可展开类型转盘，滚轮或点击即可切换
 + 保留鼠标平滑滚动
 + 保留自定义应用搜索目录
@@ -32,17 +41,26 @@
 
 Upstream:
 ```
-# Improves removable-drive index recovery and disk-monitor reliability
+# Stops FAT32/exFAT drives from rewriting the whole index for every file change
+# Keeps file changes made while a drive is being scanned
+# Recovers indexes after idle compaction, snapshot write, and hand-off failures
+# Isolates unusable indexes from search, folder browsing, metadata, and recent files
+# Preserves required rebuilds when a drive stops, restarts, or recovers its journal
+# Restarts indexing when a locked volume becomes readable again
+# Prevents repeated USN metadata replay after read failures
+# Preserves indexes and stabilizes disk monitoring when network shares or directory reads fail
 # Keeps instant results and web addresses out of file-type filters
-# Improves rounded menus and duplicate group headings
+# Collapses duplicate menu group headings
+# Uses DWM rounded corners for native menu popups
 # Improves search-box logo state display
-+ LocalSend can paste files, folders, and images directly
++ LocalSend can paste files, folders, and images directly without temporary files
 ```
 
 This fork:
 ```
 # Improves search responsiveness after startup and sleep resume
 # Fixes an occasional embedded search box left visible after startup
+# Treats image-only PDFs without extractable text as ordinary information instead of warnings
 + Adds a type wheel to quick search with wheel and click switching
 + Keeps the smooth wheel scrolling
 + Keeps custom app search folders
