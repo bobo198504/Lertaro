@@ -34,6 +34,9 @@
 + 右键类型文字可展开类型转盘，滚轮或点击即可切换
 + 保留鼠标平滑滚动
 + 保留自定义应用搜索目录
++ 文件对话框不自动弹出内联搜索卡片
++ 不提供快速启动面板
++ 不提供快速面板
 + 自动更新只检查本仓库的发行
 ```
 
@@ -64,6 +67,9 @@ This fork:
 + Adds a type wheel to quick search with wheel and click switching
 + Keeps the smooth wheel scrolling
 + Keeps custom app search folders
++ Does not open inline search automatically in file dialogs
++ Does not provide the Quick Launch panel
++ Does not provide the Quick Panel
 + Auto-update only checks this repository's releases
 ```
 

@@ -65,6 +65,11 @@ Not lazy about: input validation at trust boundaries, error handling that preven
 - **fork 每个版本的更新日志都必须含一条「保留鼠标平滑滚动」**（中文 `+ 保留鼠标平滑滚动`，英文 `+ Keeps the smooth wheel scrolling`），
   位置与其它条目同框；**只要上游还没把这个功能接回去，以后 fork 所有版本都带这条**（用户 2026-10-09 明确）。
 - **fork 每个版本的更新日志都必须含一条「自动更新只检查本仓库的发行」**（中文 `+ 自动更新只检查本仓库的发行`，英文 `+ Auto-update only checks this repository's releases`），位置与其它条目同框。本 fork 已是**正式分支**：自动更新若指向上游，上游未发版的改动会被装进便携安装（2026-10-11 拖慢搜索的权限检查即此），而便携安装无法回退。**以后 fork 所有版本都带这条**（用户 2026-10-11 明确）。
+- **fork 每个版本的更新日志都必须列出已从 fork 删除的上游功能**，位置与其它条目同框，以后所有版本延续：
+  - 中文 `+ 文件对话框不自动弹出内联搜索卡片`，英文 `+ Does not open inline search automatically in file dialogs`；
+  - 中文 `+ 不提供快速启动面板`，英文 `+ Does not provide the Quick Launch panel`；
+  - 中文 `+ 不提供快速面板`，英文 `+ Does not provide the Quick Panel`。
+  这些是「当前与上游存在的差异」，不是只写删除当时；即使源码仍保留，永久禁用也算 fork 差异（用户 2026-12-20 明确）。
 - **Ctrl+G（Quick Switch）是本 App 最重要的功能之一，不能再坏**：任何涉及活动路径提供者、对话框跟随、
   `GlobalHotkeyDetector`、`ExplorerActivePathPoller`、`ExplorerTracker.LastActiveExplorerPath` 的改动，
   都必须验证"在文件管理器里换目录后按 Ctrl+G 立刻跳到当前目录"，且**两个文件管理器同时开着**时也要成立。
