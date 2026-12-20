@@ -85,6 +85,7 @@ public sealed class SearchCategoryClassifierTests
     [DataRow(SearchCategoryFilter.Video)]
     [DataRow(SearchCategoryFilter.Archive)]
     [DataRow(SearchCategoryFilter.Folder)]
+    [DataRow(SearchCategoryFilter.File)]
     public void Matches_AShortcutPassesEveryCategory(SearchCategoryFilter filter) =>
         Assert.IsTrue(SearchCategoryClassifier.Matches(filter, "Edge.lnk", isDirectory: false),
             "the walk cannot resolve a target, so it must not be the side that drops the row");
@@ -103,6 +104,19 @@ public sealed class SearchCategoryClassifierTests
     {
         Assert.IsTrue(SearchCategoryClassifier.Matches(SearchCategoryFilter.Folder, @"D:\Downloads", isDirectory: true));
         Assert.IsFalse(SearchCategoryClassifier.Matches(SearchCategoryFilter.Document, @"D:\Downloads", isDirectory: true));
+    }
+
+    [TestMethod]
+    [DataRow("notes.docx")]
+    [DataRow("readme.xyz")]
+    [DataRow("Makefile")]
+    public void Matches_TheFileCategoryAdmitsEveryFileAndNoFolder(string name)
+    {
+        Assert.IsTrue(SearchCategoryClassifier.Matches(SearchCategoryFilter.File, name, isDirectory: false),
+            "a file with no narrower category is still a file");
+        Assert.IsFalse(SearchCategoryClassifier.Matches(SearchCategoryFilter.File, name, isDirectory: true));
+        Assert.AreNotEqual(SearchCategoryFilter.File, SearchCategoryClassifier.Classify(name, isDirectory: false),
+            "File is a filter, never a classification");
     }
 
     [TestMethod]
@@ -126,16 +140,8 @@ public sealed class SearchCategoryClassifierTests
     [DataRow(SearchCategoryFilter.All)]
     [DataRow(SearchCategoryFilter.Folder)]
     [DataRow(SearchCategoryFilter.Settings)]
-    [DataRow(SearchCategoryFilter.File)]
     public void RuleOf_TheCategoriesNoGlobCanAnswer_HaveNoRule(SearchCategoryFilter category) =>
         Assert.AreEqual(string.Empty, SearchCategoryClassifier.RuleOf(category));
-
-    [TestMethod]
-    public void Matches_FileCategory_AdmitsEveryNonDirectoryRow()
-    {
-        Assert.IsTrue(SearchCategoryClassifier.Matches(SearchCategoryFilter.File, "unknown.xyz", isDirectory: false));
-        Assert.IsFalse(SearchCategoryClassifier.Matches(SearchCategoryFilter.File, "folder", isDirectory: true));
-    }
 
     // The 24 extensions the :@ rules gained from the table must not answer twice: one file, one category.
     [TestMethod]
@@ -181,7 +187,7 @@ public sealed class SearchCategoryClassifierTests
     public void Categorize_APlaceholderSettingsRow_IsSettingsAndNotAnApplication()
     {
         // A searchable item contributed by a plugin has no file behind it: the host gives it a placeholder
-        // path naming its provider, and the system-settings ones also report themselves as applications.
+        // path naming its provider. The flag is set here anyway to pin that the provider, not the flag, decides.
         var row = new Row("__SEARCHABLE_ITEM__:SystemSettingsItemProvider:显示网络连接", isApplication: true);
 
         Assert.AreEqual(SearchCategoryFilter.Settings, SearchCategoryClassifier.Categorize(row));
@@ -190,6 +196,19 @@ public sealed class SearchCategoryClassifierTests
     [TestMethod]
     public void Categorize_APlaceholderRowFromAnotherProvider_BelongsToNoCategory() =>
         Assert.IsNull(SearchCategoryClassifier.Categorize(new Row("__SEARCHABLE_ITEM__:WebSearchProvider:cat")));
+
+    // A web-address favorite: the host's suffix (.com, .ai, .zip) is not an extension.
+    [TestMethod]
+    [DataRow("https://github.com")]
+    [DataRow("https://claude.ai")]
+    [DataRow("https://example.zip")]
+    public void Categorize_AWebAddress_IsNoFileKind(string url) =>
+        Assert.IsNull(SearchCategoryClassifier.Categorize(new Row(url)));
+
+    [TestMethod]
+    public void Categorize_ALaunchableWebAddress_IsAnApplication() =>
+        Assert.AreEqual(SearchCategoryFilter.Application,
+            SearchCategoryClassifier.Categorize(new Row("https://claude.ai", isApplication: true)));
 
     [TestMethod]
     public void Categorize_ALaunchableRowWithNoFileKind_IsAnApplication() =>

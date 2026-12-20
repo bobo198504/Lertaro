@@ -372,6 +372,22 @@ git switch local/main
    上游合并后再把实际合入的上游提交 cherry-pick/同步回 fork；不要假设 PR 内容已经进入
    `upstream/main`。fork 专属的滚动、排序和更新源不要顺手提交给上游。
 
+### 上游更新观察记录
+
+#### 2026-11-25：v5.13.6 / v5.13.7 暂不同步
+
+- 已审到上游 `9feb34cb`；这两版没有再次重做搜索引擎。
+- `v5.13.6` 主要是显示器独立配置、注入热键过滤、Everything 字段顺序、便携更新安全，以及
+  WinGet/Scoop 发布。
+- `v5.13.7` 主要是 Content Search 空闲维护/提取日志修复、LocalSend 连接与传输完整性、
+  Flow Bridge SDK 5.3.2，以及 `Program Files`/`AppData` 默认降权修正。
+- owner 判断当前收益不足，**不整版同步，也不单独 cherry-pick**；现有 fork 继续使用当前引擎、
+  排序和交互。
+- 下一步只观察更完整的功能新增，或能解决实际问题的成组修复；普通修复/文档/打包更新不自动跟进。
+- 若以后重新评估，优先回看：`0c4142e9`（注入热键）、`782805de`（Everything 字段顺序）、
+  `ca995ffd`（应用目录优先级）、`8564fad6`/`a6b823b7`/`03fe8ed7`（Content Search）、
+  LocalSend 完整性修复组。
+
 ## 搜索语义（已与 owner 逐条确认，**不要擅自"优化"**）
 - 排序梯子（2026-10-25 定稿，**两侧同序**）：`历史/收藏`（有效分降序，`Count` 为主、时间只占 15% 且永不归零）→ **以下按匹配质量** `左侧连续`（Start==0 且连续度>=1）→ `Contiguity` → `覆盖率`（Weight/Contiguity）→ `Tier` → `TypeRank` → `IsDir` → `NameOrderComparer` → `Name.Length`（**名字长度在最后**）。
   - **匹配是门槛，使用次数是首要排序键**：能匹配到才进候选，进候选后按用过多少次排。这样短名字不再靠“覆盖率天然高”压掉用户天天用的长名字。

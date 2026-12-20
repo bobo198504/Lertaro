@@ -215,7 +215,7 @@ public sealed class IndexBatchProcessor
             {
                 PluginSdk.Logger.Log(
                     $"[ContentSearch] No extractable text{DescribeLikelyCause(filePath)}: '{filePath}'",
-                    PluginSdk.LogLevel.Warn);
+                    PluginSdk.LogLevel.Info);
                 failedBatch.Add(MakeFailedItem(filePath, fileInfo));
                 return;
             }

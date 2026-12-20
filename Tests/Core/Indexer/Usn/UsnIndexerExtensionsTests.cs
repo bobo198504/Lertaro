@@ -4,10 +4,8 @@ using Lertaro.Core.Tests.IndexV2;
 
 namespace Lertaro.Core.Tests.Indexer.Usn;
 
-// ApplyFolderChange's own persist path (SaveDriveSnapshot -> LiveIndex.Compact) writes a real file under
-// Logger.UserDataDir -- the same non-injectable-real-path hazard NetworkIndexerPublisherTests' own header
-// comment calls out -- so, mirroring that suite, only the in-memory routing/bookkeeping (does the change
-// land in the delta, does it flag or skip a persist) is covered here, not the actual disk write.
+// ApplyFolderChange never writes to disk (its delta is persisted by the idle compactor -- see
+// UsnIndexerDurabilityExtensionsTests), so only the in-memory routing/bookkeeping is covered here.
 [TestClass]
 public sealed class UsnIndexerExtensionsTests
 {
@@ -147,74 +145,33 @@ public sealed class UsnIndexerExtensionsTests
     }
 
     [TestMethod]
-    public void StructuralNotifications_IgnoreDataWritesAndReportCreates()
-    {
-        using var fixture = LiveIndexFixture.Build("C", new[]
-        {
-            LiveIndexFixture.Root(),
-            new FileRecord(2, 1, "Projects", FileRecordFlags.Directory),
-            new FileRecord(3, 2, "report.txt", FileRecordFlags.None),
-        });
-        var indexer = new UsnIndexer();
-        indexer._recordIndexes["C"] = fixture.Index;
-        var structural = new List<(string Drive, IReadOnlyCollection<string>? Directories)>();
-        indexer.DirectoriesStructurallyChanged += (drive, directories) => structural.Add((drive, directories));
-
-        indexer.ApplyUsnRecord("C", new ParsedUsnRecord
-        {
-            FileReferenceNumber = 3,
-            ParentFileReferenceNumber = 2,
-            FileName = "report.txt",
-            Reason = Win32Api.USN_REASON_DATA_EXTEND,
-        });
-        Assert.IsEmpty(structural);
-
-        indexer.ApplyUsnRecord("C", new ParsedUsnRecord
-        {
-            FileReferenceNumber = 4,
-            ParentFileReferenceNumber = 2,
-            FileName = "new.txt",
-            Reason = Win32Api.USN_REASON_FILE_CREATE,
-        });
-
-        Assert.HasCount(1, structural);
-        CollectionAssert.AreEqual(new[] { @"C:\Projects" }, structural[0].Directories!.ToArray());
-    }
-
-    [TestMethod]
     public void DirectoryChangeNotifications_AreMergedUntilCatchUpEnds()
     {
         var indexer = new UsnIndexer();
         var notifications = new List<(string Drive, IReadOnlyCollection<string>? Directories)>();
-        var structural = new List<(string Drive, IReadOnlyCollection<string>? Directories)>();
         indexer.DirectoriesChanged += (drive, directories) => notifications.Add((drive, directories));
-        indexer.DirectoriesStructurallyChanged += (drive, directories) => structural.Add((drive, directories));
 
         using (indexer.SuspendDirectoryChangeNotifications())
         {
             indexer.RaiseDirectoriesChanged("C", new[] { @"C:\one" });
-            indexer.RaiseDirectoriesStructurallyChanged("C", new[] { @"C:\three" });
             indexer.RaiseDirectoriesChanged("C", new[] { @"C:\two" });
             indexer.RaiseDirectoriesChanged("D", null);
             Assert.IsEmpty(notifications);
-            Assert.IsEmpty(structural);
         }
 
         Assert.HasCount(2, notifications);
         CollectionAssert.AreEquivalent(new[] { @"C:\one", @"C:\two" }, notifications[0].Directories!.ToArray());
         Assert.AreEqual("D", notifications[1].Drive);
         Assert.IsNull(notifications[1].Directories);
-        Assert.HasCount(1, structural);
-        CollectionAssert.AreEqual(new[] { @"C:\three" }, structural[0].Directories!.ToArray());
     }
 
     // Regression coverage for the local-drive counterpart of the network-drive rescan race: a
     // non-journaled drive's FolderDriveMonitor now stays alive for the whole rebuild (see
     // ApplyFolderChange's own comment on why), so a change landing mid-rebuild must be recorded as
-    // missed instead of persisted against the doomed old LiveIndex -- ConsumeMissedFolderChangeDuringRebuild
-    // is how the rebuild's own caller finds out it needs to queue a follow-up refresh.
+    // missed -- ConsumeMissedFolderChangeDuringRebuild is how the rebuild's own caller finds out it needs
+    // to queue a follow-up refresh.
     [TestMethod]
-    public void ApplyFolderChange_DriveCurrentlyIndexing_AppliesChangeButFlagsItAsMissedInsteadOfPersisting()
+    public void ApplyFolderChange_DriveCurrentlyIndexing_AppliesChangeButFlagsItAsMissed()
     {
         using var tempDir = new TempDirectory();
         var filePath = Path.Combine(tempDir.Path, "new-file.txt");
@@ -232,6 +189,69 @@ public sealed class UsnIndexerExtensionsTests
         Assert.IsTrue(indexer.ConsumeMissedFolderChangeDuringRebuild("C"));
     }
 
+    // #298: Windows raises Changed on a folder for every add/remove inside it, and each child reports its
+    // own event -- re-reading the folder's subtree there walked millions of entries per new file.
+    [TestMethod]
+    public void ApplyFolderChange_ChangedDirectory_DoesNotReadItsChildren()
+    {
+        using var tempDir = new TempDirectory();
+        var folder = Path.Combine(tempDir.Path, "folder");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "child.txt"), "x");
+
+        using var fixture = LiveIndexFixture.Build("C", new[] { LiveIndexFixture.Root() });
+        var indexer = new UsnIndexer();
+        indexer._recordIndexes["C"] = fixture.Index;
+
+        indexer.ApplyFolderChange("C", WatcherChangeTypes.Changed, folder);
+
+        Assert.AreEqual(0, fixture.Index.GetCounts().Files);
+    }
+
+    // A folder moved in from elsewhere arrives as one Created event with no events for its contents.
+    [TestMethod]
+    public void ApplyFolderChange_CreatedDirectory_ReadsItsChildren()
+    {
+        using var tempDir = new TempDirectory();
+        var folder = Path.Combine(tempDir.Path, "folder");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "child.txt"), "x");
+
+        using var fixture = LiveIndexFixture.Build("C", new[] { LiveIndexFixture.Root() });
+        var indexer = new UsnIndexer();
+        indexer._recordIndexes["C"] = fixture.Index;
+
+        indexer.ApplyFolderChange("C", WatcherChangeTypes.Created, folder);
+
+        Assert.AreEqual(1, fixture.Index.GetCounts().Files);
+    }
+
+    // Only searches armed the idle compactor, so a FAT32/exFAT drive nobody searched grew its delta without
+    // bound. Armed past the threshold only: every idle tick also forces a full GC and a working-set trim.
+    [TestMethod]
+    [DataRow(UsnIndexerDurabilityExtensions.IdleCompactPendingThreshold, 1)]
+    [DataRow(0, 0)]
+    public void ApplyFolderChange_SignalsCompactionDueOnlyPastTheThreshold(int pendingBefore, int expectedSignals)
+    {
+        using var tempDir = new TempDirectory();
+        var filePath = Path.Combine(tempDir.Path, "new-file.txt");
+        File.WriteAllText(filePath, "x");
+        using var fixture = LiveIndexFixture.Build("C", new[] { LiveIndexFixture.Root() });
+        fixture.Index.Mutate((_, delta) =>
+        {
+            for (var i = 0; i < pendingBefore; i++)
+                delta.Upsert((UInt128)(1_000_000 + i), 1, $"f{i}", FileRecordFlags.None, 0, 0, 0, 0);
+        });
+        var indexer = new UsnIndexer();
+        indexer._recordIndexes["C"] = fixture.Index;
+        var signals = 0;
+        indexer.DeltaCompactionDue = () => signals++;
+
+        indexer.ApplyFolderChange("C", WatcherChangeTypes.Created, filePath);
+
+        Assert.AreEqual(expectedSignals, signals);
+    }
+
     [TestMethod]
     public void ApplyFolderChange_DriveNotIndexing_DoesNotFlagAMissedChange()
     {
@@ -247,26 +267,6 @@ public sealed class UsnIndexerExtensionsTests
         indexer.ApplyFolderChange("C", WatcherChangeTypes.Changed, filePath);
 
         Assert.IsFalse(indexer.ConsumeMissedFolderChangeDuringRebuild("C"));
-    }
-
-    [TestMethod]
-    public void ApplyFolderChange_StructuralNotificationsTrackCreationButNotContentChange()
-    {
-        using var tempDir = new TempDirectory();
-        var filePath = Path.Combine(tempDir.Path, "new-file.txt");
-        File.WriteAllText(filePath, "x");
-        using var fixture = LiveIndexFixture.Build("C", new[] { LiveIndexFixture.Root() });
-        var indexer = new UsnIndexer();
-        indexer._recordIndexes["C"] = fixture.Index;
-        indexer.Status.Drives.Add(new UsnIndexer.DriveIndexStatus { Drive = "C", State = "ready" });
-        var structural = 0;
-        indexer.DirectoriesStructurallyChanged += (_, _) => structural++;
-
-        indexer.ApplyFolderChange("C", WatcherChangeTypes.Created, filePath);
-        Assert.AreEqual(1, structural);
-
-        indexer.ApplyFolderChange("C", WatcherChangeTypes.Changed, filePath);
-        Assert.AreEqual(1, structural);
     }
 
     // Regression coverage for the race this whole change opened up: keeping the drive's monitor alive
@@ -300,27 +300,79 @@ public sealed class UsnIndexerExtensionsTests
         }
     }
 
-    // Regression coverage for the debounced-persist counterpart of the same race: SaveDriveSnapshot runs
-    // on a background Timer callback up to a second after ApplyFolderChange scheduled it (KeyedDebouncer),
-    // and DropDriveFromRuntime's own Cancel only stops a timer that HASN'T fired yet -- one already
-    // mid-flight when a rebuild's Dispose() runs isn't stopped by it, so a rebuild finishing for this
-    // drive while an old debounced save is still executing hits the exact same disposed-LiveIndex race.
+    // This runs on FolderDriveMonitor's debounce Timer, where an escaping exception ends the process. The
+    // "foo " file beside a "foo" folder is how DeltaPathApplierTests makes a directory read fail
+    // mid-enumeration (see the comment there). The drive is mid-rebuild here: the change is flagged missed
+    // like any other change applied during a rebuild, and the re-walk it owes is still reported, for the
+    // monitor to ask SearchEngineDriveMaintenance, which decides about the running rebuild.
     [TestMethod]
-    public void SaveDriveSnapshot_LiveIndexDisposedConcurrently_DoesNotThrow()
+    public void ApplyFolderChange_CreatedFolderWithAChildThatFailsWhileBeingRead_DoesNotThrow()
     {
-        var fixture = LiveIndexFixture.Build("C", new[] { LiveIndexFixture.Root() });
-        try
-        {
-            var indexer = new UsnIndexer();
-            indexer._driveMetadata["C"] = new UsnIndexer.DriveRuntimeMetadata { JournalId = 1, NextUsn = 100 };
-            fixture.Index.Dispose();
+        using var tempDir = new TempDirectory();
+        var drop = CreateFolderWithAChildThatFailsWhileBeingRead(tempDir.Path);
+        using var fixture = LiveIndexFixture.Build("C", new[] { LiveIndexFixture.Root() });
+        var indexer = new UsnIndexer();
+        indexer._recordIndexes["C"] = fixture.Index;
+        indexer.Status.Drives.Add(new UsnIndexer.DriveIndexStatus { Drive = "C", State = "indexing" });
 
-            indexer.SaveDriveSnapshot("C", fixture.Index);
-        }
-        finally
-        {
-            try { fixture.Dispose(); } catch { }
-        }
+        var owesRewalk = indexer.ApplyFolderChange("C", WatcherChangeTypes.Created, drop);
+
+        Assert.IsTrue(fixture.Index.ToStore().Records.Any(r => r.Name == "zzz.txt"));
+        Assert.IsTrue(owesRewalk);
+        Assert.IsTrue(indexer.ConsumeMissedFolderChangeDuringRebuild("C"));
+    }
+
+    // A Created entry whose own stat fails (a name no Win32 path may carry is the stand-in) owes a re-walk with
+    // nothing applied. While the drive reads "indexing" the request made for it is refused as a duplicate, so
+    // the missed flag has to carry it, as it does for an applied change.
+    [TestMethod]
+    public void ApplyFolderChange_CreatedEntryWhoseStatFailsDuringARebuild_FlagsItMissed()
+    {
+        using var tempDir = new TempDirectory();
+        using var fixture = LiveIndexFixture.Build("C", new[] { LiveIndexFixture.Root() });
+        var indexer = new UsnIndexer();
+        indexer._recordIndexes["C"] = fixture.Index;
+        indexer.Status.Drives.Add(new UsnIndexer.DriveIndexStatus { Drive = "C", State = "indexing" });
+
+        var owesRewalk = indexer.ApplyFolderChange("C", WatcherChangeTypes.Created, Path.Combine(tempDir.Path, "a?b"));
+
+        Assert.IsTrue(owesRewalk);
+        Assert.IsTrue(indexer.ConsumeMissedFolderChangeDuringRebuild("C"));
+    }
+
+    // A folder created or moved in raises one event and nothing for its contents, so what its walk could not
+    // read is missing until the drive is re-walked. A Changed walk only re-reads a folder whose children
+    // report their own events; re-walking the drive for that would turn the one unreadable entry into a
+    // re-walk for every change made beside it. Reporting the debt is all this does: FolderDriveMonitor asks
+    // once per batch (FolderDriveMonitorTests), so nothing here is flagged missed.
+    [TestMethod]
+    [DataRow(WatcherChangeTypes.Created, true)]
+    [DataRow(WatcherChangeTypes.Renamed, true)]
+    [DataRow(WatcherChangeTypes.Changed, false)]
+    public void ApplyFolderChange_FolderWithAChildThatFailsWhileBeingRead_OwesARewalkOnlyForANewFolder(WatcherChangeTypes changeType, bool expected)
+    {
+        using var tempDir = new TempDirectory();
+        var drop = CreateFolderWithAChildThatFailsWhileBeingRead(tempDir.Path);
+        using var fixture = LiveIndexFixture.Build("C", new[] { LiveIndexFixture.Root() });
+        var indexer = new UsnIndexer();
+        indexer._recordIndexes["C"] = fixture.Index;
+        indexer.Status.Drives.Add(new UsnIndexer.DriveIndexStatus { Drive = "C", State = "ready" });
+
+        var owesRewalk = indexer.ApplyFolderChange("C", changeType, drop, Path.Combine(tempDir.Path, "old"));
+
+        Assert.AreEqual(changeType != WatcherChangeTypes.Changed,
+            fixture.Index.ToStore().Records.Any(r => r.Name == "zzz.txt"), "Changed must not enumerate the subtree.");
+        Assert.AreEqual(expected, owesRewalk);
+        Assert.IsFalse(indexer.ConsumeMissedFolderChangeDuringRebuild("C"));
+    }
+
+    private static string CreateFolderWithAChildThatFailsWhileBeingRead(string parent)
+    {
+        var drop = Path.Combine(parent, "drop");
+        Directory.CreateDirectory(Path.Combine(drop, "foo"));
+        File.WriteAllText(@"\\?\" + Path.Combine(drop, "foo "), "x");
+        File.WriteAllText(Path.Combine(drop, "zzz.txt"), "x");
+        return drop;
     }
 
     [TestMethod]

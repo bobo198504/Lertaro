@@ -24,7 +24,6 @@ internal static class IndexBuilder
         getToken ??= _ => CancellationToken.None;
         getPreviousStore ??= _ => null;
         var stopWatch = Stopwatch.StartNew();
-        var monitorsToStart = new List<(string Drive, ulong JournalId, long NextUsn)>();
 
         var indexResults = new (string Drive, UsnDriveIndexResult? Result)[drives.Count];
         var folderResults = new (string Drive, FileRecordStore? Result)[drives.Count];
@@ -62,6 +61,27 @@ internal static class IndexBuilder
             }
         });
 
+        var monitorsToStart = HandInDrives(drives, indexResults, folderResults, cancelled,
+            setDriveState, onFolderDriveCompleted, onDriveCompleted, onDriveCancelled);
+
+        stopWatch.Stop();
+        onCompleted(stopWatch.Elapsed.TotalSeconds);
+
+        return monitorsToStart;
+    }
+
+    // Commits each completed scan independently; a failed drive must not discard later drives' results.
+    internal static List<(string Drive, ulong JournalId, long NextUsn)> HandInDrives(
+        IReadOnlyList<string> drives,
+        (string Drive, UsnDriveIndexResult? Result)[] indexResults,
+        (string Drive, FileRecordStore? Result)[] folderResults,
+        bool[] cancelled,
+        Action<string, string> setDriveState,
+        Action<string, FileRecordStore, int, int> onFolderDriveCompleted,
+        Action<string, UsnDriveIndexResult, int, int> onDriveCompleted,
+        Action<string>? onDriveCancelled)
+    {
+        var monitorsToStart = new List<(string Drive, ulong JournalId, long NextUsn)>();
         for (var i = 0; i < drives.Count; i++)
         {
             var drive = drives[i];
@@ -73,9 +93,8 @@ internal static class IndexBuilder
                 setDriveState(drive, "indexing");
 
                 var progress = (int)(((double)(i + 1) / drives.Count) * 100);
-                onDriveCompleted(drive, data, progress, i + 1);
-
-                monitorsToStart.Add((drive, data.JournalId, data.NextUsn));
+                if (TryHandIn(drive, () => onDriveCompleted(drive, data, progress, i + 1)))
+                    monitorsToStart.Add((drive, data.JournalId, data.NextUsn));
             }
             else if (folderResults[i].Result != null)
             {
@@ -84,8 +103,8 @@ internal static class IndexBuilder
                 setDriveState(drive, "indexing");
 
                 var progress = (int)(((double)(i + 1) / drives.Count) * 100);
-                onFolderDriveCompleted(drive, result, progress, i + 1);
-                monitorsToStart.Add((drive, 0, 0));
+                if (TryHandIn(drive, () => onFolderDriveCompleted(drive, result, progress, i + 1)))
+                    monitorsToStart.Add((drive, 0, 0));
             }
             else if (cancelled[i])
             {
@@ -98,9 +117,22 @@ internal static class IndexBuilder
             }
         }
 
-        stopWatch.Stop();
-        onCompleted(stopWatch.Elapsed.TotalSeconds);
-
         return monitorsToStart;
+    }
+
+    // A drive whose hand-in throws (its new index could not be written) is reported as failed, with no
+    // monitor, like a scan that failed. Escaping, it stopped every later drive's hand-in as well.
+    private static bool TryHandIn(string drive, Action handIn)
+    {
+        try
+        {
+            handIn();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[UsnIndexer] Drive {drive} indexing failed: its new index could not be handed in. {ex.Message}", LogLevel.Error);
+            return false;
+        }
     }
 }

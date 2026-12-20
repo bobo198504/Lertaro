@@ -23,12 +23,6 @@ public static class UsnIndexerExtensions
     private const uint AttributeRefreshReasons = MetadataRefreshReasons;
     private const uint DirectoryChangeReasons = MetadataRefreshReasons | Win32Api.USN_REASON_RENAME_OLD_NAME
         | Win32Api.USN_REASON_FILE_DELETE;
-    // A search result list only needs changes that can add, remove or rename a row. Data writes and
-    // ordinary metadata refreshes update the same paths and must not rebuild an otherwise idle query.
-    private const uint DirectoryStructureChangeReasons = Win32Api.USN_REASON_FILE_CREATE
-        | Win32Api.USN_REASON_FILE_DELETE | Win32Api.USN_REASON_RENAME_OLD_NAME
-        | Win32Api.USN_REASON_RENAME_NEW_NAME | Win32Api.USN_REASON_HARD_LINK_CHANGE
-        | Win32Api.USN_REASON_REPARSE_POINT_CHANGE;
     // Returns whether the batch landed in this drive's live index. UsnMonitor needs that to decide
     // whether the drive's durable journal watermark may advance (see UsnIndexerDurabilityExtensions):
     // a batch with nowhere to go must never be stamped as applied, or the next cold start replays from
@@ -73,7 +67,6 @@ public static class UsnIndexerExtensions
         // directly, so this costs a hash insert per record and no path work at all for the (many)
         // batches that turn out to be several changes in the same folder.
         var changedParentFrns = new HashSet<UInt128>();
-        var structurallyChangedParentFrns = new HashSet<UInt128>();
 
         // Apply the journal's explicit namespace changes under one write lock. Ambiguous hard-link
         // events and metadata are reconciled afterward, keeping filesystem I/O outside that lock.
@@ -96,12 +89,6 @@ public static class UsnIndexerExtensions
                     changedParentFrns.Add(parentFrn);
                     if ((record.FileAttributes & (uint)FileAttributes.Directory) != 0)
                         changedParentFrns.Add(frn);
-                }
-                if ((record.Reason & DirectoryStructureChangeReasons) != 0)
-                {
-                    structurallyChangedParentFrns.Add(parentFrn);
-                    if ((record.FileAttributes & (uint)FileAttributes.Directory) != 0)
-                        structurallyChangedParentFrns.Add(frn);
                 }
 
                 if ((record.Reason & Win32Api.USN_REASON_HARD_LINK_CHANGE) != 0
@@ -161,9 +148,6 @@ public static class UsnIndexerExtensions
         var changedDirectories = isReplay
             ? null
             : UsnIndexerChangedDirectories.Resolve(live, changedParentFrns, drive);
-        var structurallyChangedDirectories = isReplay
-            ? null
-            : UsnIndexerChangedDirectories.Resolve(live, structurallyChangedParentFrns, drive);
 
         lock (indexer.LockObj)
         {
@@ -177,8 +161,6 @@ public static class UsnIndexerExtensions
             indexer.RaiseDirectoriesChanged(drive, changedDirectories);
             SearchCoordinator.ClearCaches();
         }
-        if (!isReplay && structurallyChangedParentFrns.Count > 0)
-            indexer.RaiseDirectoriesStructurallyChanged(drive, structurallyChangedDirectories);
 
         // Stat outside any lock: a write-heavy burst (build, bulk copy) can touch hundreds of distinct
         // files in one 64KB journal buffer, and holding a lock for that many disk stats would serialize
@@ -190,7 +172,134 @@ public static class UsnIndexerExtensions
         return true;
     }
 
-    public static void ApplyFolderChange(this UsnIndexer indexer, string drive, WatcherChangeTypes changeType, string path, string? oldPath = null)
+    // Returns whether the drive owes a re-walk for this change, which FolderDriveMonitor asks for once per
+    // batch. The optional callback preserves the older caller seam; persistence failures schedule their
+    // own recovery now.
+    public static bool ApplyFolderChange(this UsnIndexer indexer, string drive, WatcherChangeTypes changeType, string path, string? oldPath = null, Action? onReindexRequired = null)
+    {
+        var root = $"{drive}:\\";
+        var isDirectory = Directory.Exists(path);
+        var normalizedPath = PathHelpers.NormalizePath(path, isDirectory);
+        var changed = false;
+        var unreadable = new List<string>();
+        var pending = MutateFolderDrive(indexer, drive, delta => changed = changeType switch
+        {
+            WatcherChangeTypes.Deleted => DeltaPathApplier.ApplyDeleted(delta, normalizedPath),
+            WatcherChangeTypes.Renamed when !string.IsNullOrWhiteSpace(oldPath) => DeltaPathApplier.ApplyRenamed(delta, (UInt128)1, root, oldPath, normalizedPath, unreadable: unreadable),
+            _ => DeltaPathApplier.ApplyCreatedOrChanged(delta, (UInt128)1, root, normalizedPath,
+                unreadable: unreadable, includeChildren: changeType != WatcherChangeTypes.Changed),
+        });
+        if (pending == null)
+            return false;
+
+        var owesRewalk = unreadable.Count > 0 && changeType != WatcherChangeTypes.Changed;
+        if (owesRewalk)
+            Logger.Log($"[UsnIndexer] {drive}: could not read {unreadable.Count} path(s), first {unreadable[0]}; the drive is owed a re-walk.", LogLevel.Warn);
+        if (!changed)
+        {
+            if (owesRewalk)
+                lock (indexer.LockObj)
+                    MarkMissedIfRebuilding(indexer, drive);
+            return owesRewalk;
+        }
+
+        // A rename moves something out of one directory and into another, so both are places a
+        // subscriber watching either one needs to hear about.
+        var changedDirectories = UsnIndexerChangedDirectories.ForPath(normalizedPath, isDirectory);
+        if (changeType == WatcherChangeTypes.Renamed && !string.IsNullOrWhiteSpace(oldPath))
+            changedDirectories.AddRange(UsnIndexerChangedDirectories.ForPath(oldPath, isDirectory: false));
+        PublishFolderChange(indexer, drive, changedDirectories, pending.Value, changeType != WatcherChangeTypes.Changed);
+        return owesRewalk;
+    }
+
+    // FolderWalkRecorder's hand-over: every path the walk saw change, checked against the disk and applied
+    // inside ONE write lock, so a live monitor's event for the same path cannot land between the check and
+    // the change -- whichever monitor applies last, the index ends up matching the disk. A path only ever
+    // reported Changed (a folder whose LastWrite moved because a child came or went) is re-read on its own,
+    // as the live monitor does. One a create/delete/rename touched is dropped with its whole subtree and
+    // re-read, which also clears children it no longer has: a folder renamed away and recreated, or
+    // replaced by a file of the same name. Anything under such a re-read path is covered by it and skipped.
+    // ponytail: that one write lock is held across every Exists check and every structural subtree re-read, in
+    // proportion to the number of distinct paths the walk recorded, plus the size of each subtree re-read. For
+    // that long, searches on this drive stall, and so does every other drive's change publication and status
+    // poll: they take UsnIndexer.LockObj and then read this drive's counts (UpdateTotalsFromRuntime), which
+    // waits for this lock -- the same stall a large idle Compact already causes. Deliberate: checking the disk
+    // outside the lock let a live event land between the check and the change. Upgrade path: stat the paths and
+    // read the subtrees outside the lock, then apply under it only what no live event has touched since (a
+    // per-path version in the delta to compare against), or apply in bounded batches that each re-check.
+    internal static bool ReconcileFolderPaths(this UsnIndexer indexer, string drive, IReadOnlyCollection<(string Path, bool Structural)> paths)
+    {
+        if (paths.Count == 0)
+            return false;
+
+        var root = $"{drive}:\\";
+        var changedDirectories = new List<string>();
+        var unreadable = new List<string>();
+        var pending = MutateFolderDrive(indexer, drive, delta =>
+        {
+            var states = paths.Select(p =>
+            {
+                var isDirectory = Directory.Exists(p.Path);
+                return (p.Path, p.Structural, IsDirectory: isDirectory, Exists: isDirectory || File.Exists(p.Path));
+            }).ToList();
+            var rewalked = new HashSet<string>(states.Where(s => s.Structural && s.Exists).Select(s => s.Path), StringComparer.OrdinalIgnoreCase);
+            foreach (var (path, structural, isDirectory, exists) in states)
+            {
+                if (HasAncestorIn(path, rewalked))
+                    continue;
+                var normalized = PathHelpers.NormalizePath(path, isDirectory);
+                var changed = !exists ? DeltaPathApplier.ApplyDeleted(delta, normalized)
+                    : structural ? DeltaPathApplier.ApplyRenamed(delta, (UInt128)1, root, normalized, normalized, unreadable: unreadable)
+                    : DeltaPathApplier.ApplyCreatedOrChanged(delta, (UInt128)1, root, normalized,
+                        unreadable: unreadable, includeChildren: false);
+                if (changed)
+                    changedDirectories.AddRange(UsnIndexerChangedDirectories.ForPath(normalized, isDirectory));
+            }
+        });
+        var owesRewalk = pending == null || unreadable.Count > 0;
+        if (pending == null || changedDirectories.Count == 0)
+            return owesRewalk;
+        PublishFolderChange(indexer, drive, changedDirectories.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            pending.Value, structuralChanged: paths.Any(path => path.Structural));
+        return owesRewalk;
+    }
+
+    private static bool HasAncestorIn(string path, HashSet<string> directories)
+    {
+        for (var parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
+        {
+            if (directories.Contains(parent))
+                return true;
+        }
+        return false;
+    }
+
+    // Whether the drive has an index a hand-over can reconcile into: registered, and not left unusable by a
+    // failed save (LiveIndex.Compact, which leaves no snapshot behind). Read through the LiveIndex's own lock,
+    // outside LockObj: a compaction writing it has no snapshot until the write ends, and must not be taken
+    // for an unusable index, nor hold up everything that takes LockObj while it writes.
+    internal static bool HasUsableIndex(this UsnIndexer indexer, string drive)
+    {
+        LiveIndex? live;
+        lock (indexer.LockObj)
+        {
+            if (!indexer._recordIndexes.TryGetValue(drive, out live))
+                return false;
+        }
+        try
+        {
+            _ = live.PendingChangeCount;
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    // Runs `mutate` against the drive's LiveIndex and returns the delta's pending-change count after it, or
+    // null when there was no index to apply it to (flagged as missed instead if the drive is mid-rebuild).
+    private static int? MutateFolderDrive(UsnIndexer indexer, string drive, Action<DeltaOverlay> mutate)
     {
         LiveIndex? live;
         lock (indexer.LockObj)
@@ -203,23 +312,19 @@ public static class UsnIndexerExtensions
                 // has nothing left to apply to, but must still be flagged as missed rather than silently
                 // dropped, same as the two cases below. Already inside the lock this method needs.
                 MarkMissedIfRebuilding(indexer, drive);
-                return;
+                return null;
             }
         }
 
-        var root = $"{drive}:\\";
-        var isDirectory = Directory.Exists(path);
-        var normalizedPath = PathHelpers.NormalizePath(path, isDirectory);
-        var changed = false;
-
         try
         {
-            live.Mutate((snapshot, delta) => changed = changeType switch
+            var pending = 0;
+            live.Mutate((_, delta) =>
             {
-                WatcherChangeTypes.Deleted => DeltaPathApplier.ApplyDeleted(delta, normalizedPath),
-                WatcherChangeTypes.Renamed when !string.IsNullOrWhiteSpace(oldPath) => DeltaPathApplier.ApplyRenamed(delta, (UInt128)1, root, oldPath, normalizedPath),
-                _ => DeltaPathApplier.ApplyCreatedOrChanged(delta, (UInt128)1, root, normalizedPath),
+                mutate(delta);
+                pending = delta.PendingChangeCount;
             });
+            return pending;
         }
         catch (ObjectDisposedException)
         {
@@ -231,44 +336,41 @@ public static class UsnIndexerExtensions
             // letting the exception escape into whatever thread the FolderDriveMonitor callback runs on.
             lock (indexer.LockObj)
                 MarkMissedIfRebuilding(indexer, drive);
-            return;
+            return null;
         }
-        if (!changed)
-            return;
+    }
 
-        // A rename moves something out of one directory and into another, so both are places a
-        // subscriber watching either one needs to hear about.
-        var changedDirectories = UsnIndexerChangedDirectories.ForPath(normalizedPath, isDirectory);
-        if (changeType == WatcherChangeTypes.Renamed && !string.IsNullOrWhiteSpace(oldPath))
-            changedDirectories.AddRange(UsnIndexerChangedDirectories.ForPath(oldPath, isDirectory: false));
-
-        bool isRebuilding;
+    private static void PublishFolderChange(UsnIndexer indexer, string drive, List<string> changedDirectories, int pendingChangeCount, bool structuralChanged)
+    {
         lock (indexer.LockObj)
         {
             indexer.UpdateTotalsFromRuntime();
             indexer.UpdateDriveCounts(drive);
-            isRebuilding = MarkMissedIfRebuilding(indexer, drive);
+            // While this drive is being rebuilt its FolderDriveMonitor stays alive and keeps applying
+            // changes to THIS old LiveIndex (immediately searchable); the flag lets the rebuild's caller
+            // queue one follow-up refresh -- see ConsumeMissedFolderChangeDuringRebuild.
+            MarkMissedIfRebuilding(indexer, drive);
         }
         indexer.RaiseDirectoriesChanged(drive, changedDirectories);
-        if (changeType is WatcherChangeTypes.Created or WatcherChangeTypes.Deleted or WatcherChangeTypes.Renamed)
+        if (structuralChanged)
             indexer.RaiseDirectoriesStructurallyChanged(drive, changedDirectories);
         SearchCoordinator.ClearCaches();
-        // While this drive is being rebuilt, its FolderDriveMonitor stays alive (mirroring
-        // NetworkIndexerPublisher/WatcherManager's own approach for network/WSL/folder-index drives)
-        // and keeps applying changes to THIS old LiveIndex's in-memory delta above -- immediately
-        // searchable -- but persisting here would race the rebuild's own SnapshotWriter.Write to the
-        // same cache path, and this LiveIndex is about to be disposed and replaced wholesale anyway
-        // (see UsnIndexerBuildExtensions.OnDriveCompleted). The missed flag set above lets the
-        // rebuild's own caller queue one follow-up refresh once it finishes, so the fresh walk gets a
-        // chance to observe whatever was missed on its own -- see ConsumeMissedFolderChangeDuringRebuild.
-        //
-        // Otherwise: SaveDriveSnapshot does a synchronous FULL Compact(force: true) -- calling it on
-        // every single debounced-batch item from FolderDriveMonitor meant one full-index rewrite per
-        // changed file, same unthrottled cost WatcherManager had for network/WSL/folder-index drives.
-        // Only the expensive disk persist is debounced per drive, so a burst of changes collapses into
-        // one rewrite once that drive goes quiet for a bit.
-        if (!isRebuilding)
-            indexer._folderChangeSaveDebounce.Schedule(drive, () => indexer.SaveDriveSnapshot(drive, live));
+        // No persist here. It used to be a debounced full Compact(force: true) of the whole drive about a
+        // second after any change, which on a multi-million-entry exFAT drive meant a constant rewrite
+        // loop (#298). The idle compactor folds the delta in once it is big enough to be worth it
+        // (UsnIndexerDurabilityExtensions.CompactIdleDeltas). Losing an unpersisted delta costs little: a
+        // non-journal drive has no journal to replay, so cold start re-walks it with forceFullScan and its
+        // cache only serves searches until that walk lands; DriveRecovery's non-forced rebuild reads it as
+        // the walk's diff baseline only for a drive that comes back with no index loaded.
+        // Only searches arm that compactor's idle tick (IdleTrimGate), so on a drive nobody searches the
+        // delta would grow without bound: arm it from here too, but only past the threshold, since every
+        // idle tick also forces a full GC and a working-set trim.
+        // ponytail: the tick still waits for 3 s with no change, so a drive that never goes quiet that long
+        // keeps growing until it does, and a long copy with pauses rewrites the whole snapshot once per
+        // IdleCompactPendingThreshold changes. Upgrade path if either bites: a per-drive compaction trigger
+        // that does not wait for quiet, or a threshold scaled to the drive's size.
+        if (pendingChangeCount >= UsnIndexerDurabilityExtensions.IdleCompactPendingThreshold)
+            indexer.DeltaCompactionDue?.Invoke();
         indexer.PublishStatusChanged();
     }
 
@@ -276,8 +378,7 @@ public static class UsnIndexerExtensions
     // current rebuild (if State == "indexing" right now) and returns whether it did -- shared by
     // ApplyFolderChange's three "nothing to apply this change to" cases (drive not tracked at all,
     // caught a concurrent LiveIndex disposal, or applied successfully but the drive turned out to be
-    // rebuilding) and by the normal in-progress path that still needs the bool to decide whether to skip
-    // the persist below.
+    // rebuilding) and by the normal in-progress path.
     private static bool MarkMissedIfRebuilding(UsnIndexer indexer, string drive)
     {
         var item = indexer.Status.Drives.FirstOrDefault(d => d.Drive.Equals(drive, StringComparison.OrdinalIgnoreCase));
@@ -285,6 +386,27 @@ public static class UsnIndexerExtensions
         if (isRebuilding)
             indexer._missedFolderChangeDuringRebuild.Add(drive);
         return isRebuilding;
+    }
+
+    // A re-walk request from a FAT32/exFAT drive's live FolderDriveMonitor: a watcher that errored or came
+    // back after an outage, or a change it could not apply. While the drive's own rebuild has a
+    // FolderWalkRecorder registered -- from before its walk until its hand-over -- the walk sees whatever
+    // happened before it began and the recorder whatever happened since, so queuing another rebuild only
+    // re-walked the whole drive again. The request is left to that recording instead, and it stays owed
+    // whatever happens to the build: the hand-over covers it (a recording cut short by a cancel, a removal or
+    // an overflow asks for its own one re-walk), and a build that never hands over raises it as the plain
+    // request (FolderWalkRecorder.Discard, SettleFailedBuild). Otherwise the request goes through unchanged.
+    internal static void RequestFolderReindex(this UsnIndexer indexer, string drive, Action<string>? onReindexRequired)
+    {
+        lock (indexer.LockObj)
+        {
+            if (indexer._walkRecorders.TryGetValue(drive, out var recorder))
+            {
+                recorder.DeferReindex();
+                return;
+            }
+        }
+        onReindexRequired?.Invoke(drive);
     }
 
     // Consumes (clears) the "a change was detected while this drive was being rebuilt" flag set by
@@ -296,29 +418,5 @@ public static class UsnIndexerExtensions
     {
         lock (indexer.LockObj)
             return indexer._missedFolderChangeDuringRebuild.Remove(drive);
-    }
-
-    public static void SaveDriveSnapshot(this UsnIndexer indexer, string drive, LiveIndex live)
-    {
-        UsnIndexer.DriveRuntimeMetadata? metadata;
-        lock (indexer.LockObj)
-        {
-            if (!indexer._driveMetadata.TryGetValue(drive, out metadata))
-                return;
-        }
-
-        var cacheDir = LocalDriveCacheLocator.DefaultCacheDir;
-        try
-        {
-            live.Compact(LocalDriveCacheLocator.GetCachePath(cacheDir, drive), new CompactionStamp(metadata.JournalId, metadata.NextUsn), force: true);
-        }
-        catch (ObjectDisposedException)
-        {
-            // This runs on a KeyedDebouncer Timer callback up to a second after ApplyFolderChange
-            // scheduled it -- DropDriveFromRuntime's own Cancel only stops a timer that hasn't fired yet;
-            // one already mid-flight (past the dictionary lookup above, about to call Compact) when a
-            // rebuild's Dispose() runs isn't stopped by it. Nothing to persist: a rebuild replacing this
-            // drive's LiveIndex already supersedes whatever this stale save would have written.
-        }
     }
 }

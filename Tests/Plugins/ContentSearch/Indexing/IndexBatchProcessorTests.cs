@@ -74,7 +74,7 @@ public sealed class IndexBatchProcessorTests
     }
 
     [TestMethod]
-    public async Task ProcessBatchAsync_ImageOnlyPdf_WarnsNoExtractableText()
+    public async Task ProcessBatchAsync_ImageOnlyPdf_LogsNoExtractableTextAsInfo()
     {
         var file = Path.Combine(_tempDir, "scanned.pdf");
         await File.WriteAllBytesAsync(file, PdfTestDocument.SinglePage("0 0 1 rg 72 720 200 100 re f"));
@@ -86,8 +86,10 @@ public sealed class IndexBatchProcessorTests
         Assert.IsNotNull(record);
         Assert.IsNotNull(record.FailedAt);
         Assert.IsTrue(
-            _logLines.Any(l => l.Contains("No extractable text (likely image-only PDF)", StringComparison.Ordinal) && l.Contains(file, StringComparison.Ordinal)),
-            $"Expected a no-text warning in: [{string.Join("; ", _logLines)}]");
+            _logLines.Any(l => l.StartsWith("Info: ", StringComparison.Ordinal)
+                && l.Contains("No extractable text (likely image-only PDF)", StringComparison.Ordinal)
+                && l.Contains(file, StringComparison.Ordinal)),
+            $"Expected a no-text info line in: [{string.Join("; ", _logLines)}]");
     }
 
     [TestMethod]

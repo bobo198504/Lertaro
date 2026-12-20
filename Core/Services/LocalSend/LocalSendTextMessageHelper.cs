@@ -5,6 +5,8 @@ namespace Lertaro.Core.Services.LocalSend;
 /// <summary>Recognizes the single-file text-message form defined by LocalSend.</summary>
 public static class LocalSendTextMessageHelper
 {
+    public const int MaxPreviewBytes = 16 * 1024;
+
     public static bool TryGetMessage(PrepareUploadRequestDto dto, out string message)
     {
         message = string.Empty;

@@ -78,7 +78,8 @@ internal static class IndexCacheManager
         string cacheDir,
         List<(string Drive, ulong JournalId, long NextUsn)> driveMetadata,
         IReadOnlyDictionary<string, LiveIndex> recordIndexes,
-        IReadOnlyDictionary<string, UsnIndexer.DriveRuntimeMetadata> driveMetadataMap)
+        IReadOnlyDictionary<string, UsnIndexer.DriveRuntimeMetadata> driveMetadataMap,
+        ICollection<string>? recoveryDrives)
     {
         foreach (var meta in driveMetadata)
         {
@@ -87,9 +88,27 @@ internal static class IndexCacheManager
 
             if (recordIndexes.TryGetValue(meta.Drive, out var live))
             {
-                metadata.JournalId = meta.JournalId;
-                metadata.NextUsn = meta.NextUsn;
-                live.Compact(LocalDriveCacheLocator.GetCachePath(cacheDir, meta.Drive), new CompactionStamp(meta.JournalId, meta.NextUsn), force: true);
+                if (!metadata.JournalWatermarkPinned)
+                {
+                    metadata.JournalId = meta.JournalId;
+                    metadata.NextUsn = meta.NextUsn;
+                }
+                try
+                {
+                    live.Compact(LocalDriveCacheLocator.GetCachePath(cacheDir, meta.Drive),
+                        new CompactionStamp(metadata.JournalId, metadata.NextUsn), force: true);
+                }
+                catch
+                {
+                    // Pinned whether or not anyone is asked. An index an idle pass already found unusable was asked
+                    // for then, and its claim is spent; one the alias reconciler left unusable is still unclaimed, and
+                    // this save asks. With no request to make (`recoveryDrives` null), the claim is left for the idle
+                    // pass that finds it (CompactIdleDeltas).
+                    if (UsnIndexerDurabilityExtensions.PreserveJournalRecoveryStamp(live, metadata) &&
+                        recoveryDrives != null && live.ClaimRecoveryReport())
+                        recoveryDrives.Add(meta.Drive);
+                    throw;
+                }
             }
         }
     }

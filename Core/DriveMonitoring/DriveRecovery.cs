@@ -4,7 +4,8 @@ namespace Lertaro.Core.DriveMonitoring;
 
 internal static class DriveRecovery
 {
-    public static void RestoreOrRebuild(
+    // True once the drive's index is handed over to a monitor, restored or rebuilt.
+    public static bool RestoreOrRebuild(
         UsnIndexer indexer,
         string cacheDir,
         string drive,
@@ -15,7 +16,16 @@ internal static class DriveRecovery
         Action<string>? onReindexAfterRemoval = null)
     {
         Logger.Log($"[SearchEngine] Restoring newly available drive {drive} from cache if possible.");
-        var cached = indexer.TryLoadDriveFromCache(cacheDir, drive);
+        // A FAT32/exFAT drive whose index is still loaded -- a re-walk for a lost watcher, a follow-up --
+        // keeps serving it while the walk runs, and the walk diffs against it. (A manual rebuild does not come
+        // here: it also keeps serving the index, but walks in full.) Reloading the
+        // cache here rolled search back to the last compaction (that drive's whole uncompacted delta, since
+        // changes are no longer persisted one by one) for as long as the walk took. A drive that returned
+        // after a removal has none loaded (DropDriveFromRuntime), so it still restores from its cache.
+        bool loaded;
+        lock (indexer.LockObj)
+            loaded = indexer._recordIndexes.ContainsKey(drive);
+        var cached = loaded && !VolumeHelper.SupportsUsnJournal(drive) ? null : indexer.TryLoadDriveFromCache(cacheDir, drive);
         // A cache from a scan interrupted before finishing (crash/restart mid-walk, not a graceful Stop)
         // must not be mistaken for "restored, nothing more to do" -- see UsnIndexer.IsDriveIndexComplete's
         // own comment. Skips straight past the catch-up/folder-restore short-circuits below to the rebuild
@@ -34,10 +44,10 @@ internal static class DriveRecovery
                 var nextUsn = indexer.CatchUpDrive(drive, cached.Value.JournalId, cached.Value.NextUsn, rebuildToken);
                 if (nextUsn >= 0)
                 {
-                    TrySaveDriveCache(indexer, cacheDir, new() { (drive, cached.Value.JournalId, nextUsn) }, drive, "USN catch-up");
-                    DriveMonitorFactory.EnsureMonitor(indexer, drive, cached.Value.JournalId, nextUsn, token, onReindexRequired, onRemovalRequested, onReindexAfterRemoval);
+                    TrySaveDriveCache(indexer, cacheDir, new() { (drive, cached.Value.JournalId, nextUsn) }, drive, "USN catch-up", onReindexRequired);
+                    DriveMonitorFactory.EnsureMonitor(indexer, drive, cached.Value.JournalId, nextUsn, token, rebuildToken, onReindexRequired, onRemovalRequested, onReindexAfterRemoval);
                     Logger.Log($"[SearchEngine] Restored drive {drive} from cache and USN catch-up.");
-                    return;
+                    return true;
                 }
 
                 // Catch-up failed (journal mismatch/error) -- this cache can't be trusted even as a diff
@@ -46,7 +56,7 @@ internal static class DriveRecovery
             }
         }
 
-        Logger.Log($"[SearchEngine] Cache restore unavailable for drive {drive}; rebuilding this drive only.");
+        Logger.Log($"[SearchEngine] Rebuilding drive {drive} only (its cache was not restored, or its loaded index is kept as the baseline).");
         // Stop only the live watcher before rebuilding. Keep the device notification registered so a
         // physical removal during this rebuild can cancel its scan and schedule recovery.
         if (VolumeHelper.SupportsUsnJournal(drive))
@@ -59,19 +69,23 @@ internal static class DriveRecovery
             // Settles as "cached" (a Stop, not an error), "failed", or -- when the volume is simply not
             // mounted any more -- a drive parked for re-insertion. See DriveArrivalRecovery for why the
             // last one must not end here.
-            DriveArrivalRecovery.SettleFailedBuild(indexer, drive, wasCancelled, token, onReindexRequired);
-            return;
+            DriveArrivalRecovery.SettleFailedBuild(indexer, drive, wasCancelled, rebuildToken, token, onReindexRequired, onReindexRequired);
+            return false;
         }
 
+        // No cancellation check from here on: the build has already swapped its new index in, so stopping now
+        // would stop nothing, and skipping the hand-over would leave that index without every change made
+        // during its walk. A recording the cancel cut short asks for its own re-walk at the hand-over.
         foreach (var (builtDrive, journalId, nextUsn) in metadata)
-            DriveMonitorFactory.EnsureMonitor(indexer, builtDrive, journalId, nextUsn, token, onReindexRequired, onRemovalRequested, onReindexAfterRemoval);
+            DriveMonitorFactory.EnsureMonitor(indexer, builtDrive, journalId, nextUsn, token, rebuildToken, onReindexRequired, onRemovalRequested, onReindexAfterRemoval);
 
-        // The drive's own monitor stayed alive throughout the rebuild (see
-        // UsnIndexerExtensions.ApplyFolderChange); if it detected a change it couldn't persist against
-        // the doomed old LiveIndex, queue one follow-up refresh so the next walk observes it. A journal
-        // drive (monitor already stopped above) never sets this flag in the first place.
+        // A change the drive's old monitor applied to the doomed old LiveIndex during the rebuild (see
+        // UsnIndexerExtensions.ApplyFolderChange), or a USN batch that found no LiveIndex while the rebuild
+        // swapped it (ApplyUsnRecords), flags the drive: queue one follow-up so the next walk observes it. A
+        // FAT32/exFAT drive's hand-over has already cleared the flag, since its recording covered the walk.
         if (indexer.ConsumeMissedFolderChangeDuringRebuild(drive))
             onReindexRequired?.Invoke(drive);
+        return true;
     }
 
     private static void TrySaveDriveCache(
@@ -79,13 +93,14 @@ internal static class DriveRecovery
         string cacheDir,
         List<(string Drive, ulong JournalId, long NextUsn)> metadata,
         string drive,
-        string stage)
+        string stage,
+        Action<string>? onReindexRequired)
     {
         if (metadata.Count == 0)
             return;
         try
         {
-            indexer.SaveDrivesToCache(cacheDir, metadata);
+            indexer.SaveDrivesToCache(cacheDir, metadata, onReindexRequired);
         }
         catch (Exception ex)
         {

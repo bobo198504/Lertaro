@@ -11,11 +11,28 @@ public static class UsnIndexerCacheExtensions
     public static void SaveDrivesToCache(
         this UsnIndexer indexer,
         string cacheDir,
-        List<(string Drive, ulong JournalId, long NextUsn)> driveMetadata)
+        List<(string Drive, ulong JournalId, long NextUsn)> driveMetadata,
+        Action<string>? onReindexRequired = null)
     {
-        lock (indexer.LockObj)
+        var recoveryDrives = onReindexRequired is null ? null : new List<string>();
+        try
         {
-            IndexCacheManager.SaveDrivesToCache(cacheDir, driveMetadata, indexer._recordIndexes, indexer._driveMetadata);
+            lock (indexer.LockObj)
+                IndexCacheManager.SaveDrivesToCache(cacheDir, driveMetadata, indexer._recordIndexes, indexer._driveMetadata, recoveryDrives);
+        }
+        finally
+        {
+            // Queue outside LockObj: recovery takes the drive-maintenance lock and can replace this index. An
+            // index this save left unusable serves nothing, so its rebuild skips the retry backoff once, as when
+            // the idle compactor finds one (SearchEngineDriveMaintenance's `serving`).
+            if (recoveryDrives != null)
+            {
+                var unusable = recoveryDrives.Where(drive => !indexer.HasUsableIndex(drive)).ToList();
+                lock (indexer.LockObj)
+                    indexer._leftUnusable.UnionWith(unusable);
+                foreach (var drive in recoveryDrives)
+                    onReindexRequired!.Invoke(drive);
+            }
         }
     }
 
@@ -55,7 +72,7 @@ public static class UsnIndexerCacheExtensions
             {
                 indexer._driveMetadata[item.Drive] = item.Metadata;
                 indexer._recordIndexes[item.Drive] = item.Live;
-                var (files, dirs) = item.Live.GetCounts();
+                var (files, dirs) = UsnIndexer.CountsOf(item.Live);
                 indexer.Status.TotalFiles += files;
                 indexer.Status.TotalDirs += dirs;
                 indexer.Status.ActiveDrives.Add(item.Drive);
@@ -84,22 +101,24 @@ public static class UsnIndexerCacheExtensions
             return null;
         var (live, metadata) = opened.Value;
 
+        LiveIndex? previous;
         lock (indexer.LockObj)
         {
+            indexer._recordIndexes.TryGetValue(drive, out previous);
             indexer._driveMetadata[drive] = metadata;
             indexer._recordIndexes[drive] = live;
 
             if (!indexer.Status.ActiveDrives.Contains(drive, StringComparer.OrdinalIgnoreCase))
                 indexer.Status.ActiveDrives.Add(drive);
 
-            var totals = indexer._recordIndexes.Values.Select(r => r.GetCounts()).ToList();
-            indexer.Status.TotalFiles = totals.Sum(t => t.Files);
-            indexer.Status.TotalDirs = totals.Sum(t => t.Dirs);
+            indexer.UpdateTotalsFromRuntime();
             indexer.Status.State = "ready";
             indexer.Status.Progress = 100;
             indexer.UpdateDriveCounts(drive, markReady: true);
-            return (metadata.JournalId, metadata.NextUsn);
         }
+        // Recovery replaces a still-loaded index; release its mapping before the next save.
+        previous?.Dispose();
+        return (metadata.JournalId, metadata.NextUsn);
     }
 
     // Whether the drive's currently-loaded runtime metadata came from a genuinely finished scan, as
@@ -146,21 +165,18 @@ public static class UsnIndexerCacheExtensions
         return dropped;
     }
 
-    public static void DropDriveFromRuntime(this UsnIndexer indexer, string drive)
+    // True if it dropped an index: the check and the drop under one lock.
+    public static bool DropDriveFromRuntime(this UsnIndexer indexer, string drive)
     {
-        // Cancels (not fires) any pending debounced ApplyFolderChange save for this drive -- letting it
-        // fire after Dispose() below would call Compact() on an already-disposed LiveIndex.
-        indexer._folderChangeSaveDebounce.Cancel(drive);
-
         lock (indexer.LockObj)
         {
             indexer._driveMetadata.Remove(drive);
-            if (indexer._recordIndexes.Remove(drive, out var live))
-                live.Dispose();
+            var dropped = indexer._recordIndexes.Remove(drive, out var live);
+            if (dropped)
+                live!.Dispose();
             indexer.Status.ActiveDrives.RemoveAll(d => d.Equals(drive, StringComparison.OrdinalIgnoreCase));
-            var totals = indexer._recordIndexes.Values.Select(r => r.GetCounts()).ToList();
-            indexer.Status.TotalFiles = totals.Sum(t => t.Files);
-            indexer.Status.TotalDirs = totals.Sum(t => t.Dirs);
+            indexer.UpdateTotalsFromRuntime();
+            return dropped;
         }
     }
 
@@ -185,17 +201,7 @@ public static class UsnIndexerCacheExtensions
             return null;
         }
 
-        var metadata = new UsnIndexer.DriveRuntimeMetadata
-        {
-            SourceKind = snapshot.SourceKind,
-            IdKind = snapshot.IdKind,
-            FileSystemType = snapshot.FileSystemType,
-            VolumeSerialNumber = snapshot.VolumeSerialNumber,
-            RootId = snapshot.RootId,
-            JournalId = snapshot.JournalId,
-            NextUsn = snapshot.NextUsn,
-            IsComplete = snapshot.IsComplete,
-        };
+        var metadata = MetadataOf(snapshot);
         if (!IsCurrentVolumeCache(drive, metadata))
         {
             snapshot.Dispose();
@@ -205,6 +211,18 @@ public static class UsnIndexerCacheExtensions
         AliasProvidersReconciler.ReconcileIfStale(live, v2Path, drive);
         return (live, metadata);
     }
+
+    internal static UsnIndexer.DriveRuntimeMetadata MetadataOf(Snapshot snapshot) => new()
+    {
+        SourceKind = snapshot.SourceKind,
+        IdKind = snapshot.IdKind,
+        FileSystemType = snapshot.FileSystemType,
+        VolumeSerialNumber = snapshot.VolumeSerialNumber,
+        RootId = snapshot.RootId,
+        JournalId = snapshot.JournalId,
+        NextUsn = snapshot.NextUsn,
+        IsComplete = snapshot.IsComplete,
+    };
 
     private static bool IsCurrentVolumeCache(string drive, UsnIndexer.DriveRuntimeMetadata metadata)
     {

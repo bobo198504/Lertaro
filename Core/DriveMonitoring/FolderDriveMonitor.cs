@@ -7,21 +7,34 @@ internal sealed class FolderDriveMonitor : IDisposable
     private readonly record struct PendingChange(WatcherChangeTypes ChangeType, string Path, string? OldPath);
 
     private readonly string _drive;
-    private readonly Action<WatcherChangeTypes, string, string?> _onChange;
+    // Returns whether the change could be applied only in part, so the drive owes a re-walk.
+    private readonly Func<WatcherChangeTypes, string, string?, bool> _onChange;
     private readonly Action? _onReindexRequired;
+    private readonly Action? _onUnavailable;
     private readonly CancellationToken _token;
     private readonly object _gate = new();
+    private readonly object _flushGate = new();
     private readonly DriveWatcherHost _host;
     private readonly List<PendingChange> _pending = new();
+    // Paths already queued for an upsert since their last delete/rename, so a burst of Changed events on
+    // one file (every write raises several) is applied once. Guarded by _gate, cleared with _pending.
+    private readonly HashSet<string> _pendingUpserts = new(StringComparer.OrdinalIgnoreCase);
+    // Our own data directory (the .idx caches and logs). A portable install on this very drive would
+    // otherwise see each index rewrite as a change that schedules the next one, forever.
+    private readonly string _ignoredPrefix;
     private readonly WatcherLossRefreshGate _lossGate = new();
     private Timer? _debounce;
-    private bool _disposed;
+    private volatile bool _disposed;
 
-    public FolderDriveMonitor(string drive, Action<WatcherChangeTypes, string, string?> onChange, CancellationToken token, Action? onReindexRequired = null)
+    // `onUnavailable` runs on every failed attempt to start the watcher (root missing, or the start threw),
+    // for an owner that needs to know nothing watched at some point; DriveWatcherHost retries meanwhile.
+    public FolderDriveMonitor(string drive, Func<WatcherChangeTypes, string, string?, bool> onChange, CancellationToken token, Action? onReindexRequired = null, Action? onUnavailable = null)
     {
         _drive = drive;
+        _ignoredPrefix = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Logger.SharedDataDir)) + Path.DirectorySeparatorChar;
         _onChange = onChange;
         _onReindexRequired = onReindexRequired;
+        _onUnavailable = onUnavailable;
         _token = token;
         _host = new DriveWatcherHost(
             nameof(FolderDriveMonitor),
@@ -33,6 +46,14 @@ internal sealed class FolderDriveMonitor : IDisposable
             {
                 if (!_disposed && !_token.IsCancellationRequested && _lossGate.Recovered(_drive))
                     _onReindexRequired?.Invoke();
+            },
+            // A watcher that could not start raises no Error, yet whatever changes until one does is missed
+            // all the same. Armed here and requested once, by onStarted above, when a watcher finally comes
+            // up: not now, while the root may not even be there to walk.
+            onUnavailable: () =>
+            {
+                _ = RequestReindex();
+                _onUnavailable?.Invoke();
             });
     }
 
@@ -41,7 +62,9 @@ internal sealed class FolderDriveMonitor : IDisposable
     private bool ConfigureWatcher(FileSystemWatcher watcher, string drive, Action restart, Action retry, Action<string> logError)
     {
         watcher.IncludeSubdirectories = true;
-        watcher.InternalBufferSize = 64 * 1024;
+        // An overflow costs a full re-walk of the drive (millions of entries on the large exFAT disks this
+        // serves), so buy headroom: 64 KB is only the ceiling for network watchers, not local ones.
+        watcher.InternalBufferSize = 256 * 1024;
         watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite |
                                NotifyFilters.Size | NotifyFilters.Attributes | NotifyFilters.CreationTime;
         FileSystemEventHandler changed = (_, e) => Schedule(e.ChangeType, e.FullPath, null);
@@ -78,15 +101,33 @@ internal sealed class FolderDriveMonitor : IDisposable
         }
     }
 
-    private void Schedule(WatcherChangeTypes changeType, string path, string? oldPath = null)
+    internal void Schedule(WatcherChangeTypes changeType, string path, string? oldPath = null)
     {
-        if (_token.IsCancellationRequested)
+        if (_token.IsCancellationRequested || IsIgnored(path) && (oldPath == null || IsIgnored(oldPath)))
             return;
 
         lock (_gate)
         {
             if (_disposed)
                 return;
+
+            // Apply reads the path's CURRENT state at flush time, so a repeat upsert adds nothing -- unless a
+            // delete or rename of that path sits between the two, which is why those drop it from the set.
+            switch (changeType)
+            {
+                case WatcherChangeTypes.Changed when !_pendingUpserts.Add(path):
+                    return;
+                case WatcherChangeTypes.Created:
+                    _pendingUpserts.Add(path);
+                    break;
+                case WatcherChangeTypes.Deleted:
+                    _pendingUpserts.Remove(path);
+                    break;
+                case WatcherChangeTypes.Renamed:
+                    if (oldPath != null) _pendingUpserts.Remove(oldPath);
+                    _pendingUpserts.Add(path);
+                    break;
+            }
             _pending.Add(new PendingChange(changeType, path, oldPath));
 
             // One timer, re-armed, instead of disposing and rebuilding it per event: a raw
@@ -101,23 +142,64 @@ internal sealed class FolderDriveMonitor : IDisposable
         }
     }
 
-    private void FlushPending()
-    {
-        PendingChange[] batch;
-        lock (_gate)
-        {
-            if (_pending.Count == 0)
-                return;
+    private bool IsIgnored(string path) => path.StartsWith(_ignoredPrefix, StringComparison.OrdinalIgnoreCase);
 
-            batch = _pending.ToArray();
-            _pending.Clear();
+    // Serialized so a caller flushing by hand (FolderWalkRecorder.Stop) returns only after a timer flush
+    // already in flight has delivered its older batch too, and so Dispose can wait one out.
+    internal void FlushPending()
+    {
+        lock (_flushGate)
+        {
+            PendingChange[] batch;
+            lock (_gate)
+            {
+                if (_pending.Count == 0)
+                    return;
+
+                batch = _pending.ToArray();
+                _pending.Clear();
+                _pendingUpserts.Clear();
+            }
+
+        // A re-walk the batch owes is asked for once, after the whole batch: the request marks the drive
+        // "indexing" at once, so every later change in it would be flagged as missed by that rebuild and buy
+        // a second walk, although the walk has not started yet. Whether a rebuild is already pending or
+        // running is SearchEngineDriveMaintenance's to decide, not this monitor's.
+        var owesRewalk = false;
+        // Last resort: this runs on a Timer callback, where an unhandled exception terminates the process,
+        // and _onChange reaches the index, its subscribers and the persist debouncer. Same answer as
+        // WatcherManager's handlers on the network side: log it and re-walk the drive, which also covers
+        // the rest of this batch.
+        // ponytail: not gated like WatcherLossRefreshGate, so a change that fails every time asks for a
+        // re-walk on every flush. SearchEngineDriveMaintenance folds the asks that arrive while a walk runs,
+        // or while its retry waits, into one follow-up, and that follow-up's delay backs off to 10 min. Gate
+        // it per drive if that ever shows up in the logs.
+        try
+        {
+            foreach (var item in batch)
+            {
+                // Disposed means a successor monitor (or the walk recorder's hand-over) owns this drive now:
+                // an older event applied after it would undo what that successor just applied.
+                if (_token.IsCancellationRequested || _disposed)
+                    return;
+                owesRewalk |= _onChange(item.ChangeType, item.Path, item.OldPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[{nameof(FolderDriveMonitor)}] Applying a change on {_drive} failed, re-walking the drive: {ex}", LogLevel.Error);
+            if (!_disposed && !_token.IsCancellationRequested)
+                owesRewalk = true;
         }
 
-        foreach (var item in batch)
-        {
-            if (_token.IsCancellationRequested)
-                return;
-            _onChange(item.ChangeType, item.Path, item.OldPath);
+        // Asked even if this monitor was disposed meanwhile: the debt belongs to the drive, and a change
+        // already applied to its index is one the replacement monitor (EnsureMonitor after a rebuild disposes
+        // this one without cancelling its token) never hears about again. For a drive removed meanwhile the
+        // request is the same stray one this catch and the watcher's Error path could already make: the
+        // rebuild fails on the unmounted volume and SettleFailedBuild parks it for re-insertion. A cancelled
+        // token (shutdown) asks nothing.
+        if (owesRewalk && !_token.IsCancellationRequested)
+            _onReindexRequired?.Invoke();
         }
     }
 
@@ -132,5 +214,9 @@ internal sealed class FolderDriveMonitor : IDisposable
             _debounce = null;
         }
         _host.Dispose();
+        // Wait out a flush already delivering (at most the one callback it is inside: the loop above stops
+        // at the next item), so nothing from this monitor lands after Dispose returns. A caller must not
+        // hold UsnIndexer.LockObj or any other lock that callback (ApplyFolderChange) takes.
+        lock (_flushGate) { }
     }
 }

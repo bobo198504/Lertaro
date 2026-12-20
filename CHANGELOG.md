@@ -5,6 +5,50 @@
 符号：* 核心功能　+ 小功能添加　# 修复。只写"改了什么"。
 -->
 
+## v5.14.9.1
+
+## 更新内容
+
+上游：
+```
+# 优化移动盘索引恢复和磁盘监视稳定性
+# 修复无效即时结果和网址进入文件类型筛选
+# 优化菜单圆角与重复分组显示
+# 优化搜索框 Logo 状态显示
++ LocalSend 支持直接粘贴文件、文件夹和图片
+```
+
+本fork：
+```
+# 优化开机和睡眠恢复后的搜索流畅度
+# 修复开机偶尔出现常驻内联搜索框
++ 右键类型文字可展开类型转盘，滚轮或点击即可切换
++ 保留鼠标平滑滚动
++ 保留自定义应用搜索目录
++ 自动更新只检查本仓库的发行
+```
+
+## What's changed
+
+Upstream:
+```
+# Improves removable-drive index recovery and disk-monitor reliability
+# Keeps instant results and web addresses out of file-type filters
+# Improves rounded menus and duplicate group headings
+# Improves search-box logo state display
++ LocalSend can paste files, folders, and images directly
+```
+
+This fork:
+```
+# Improves search responsiveness after startup and sleep resume
+# Fixes an occasional embedded search box left visible after startup
++ Adds a type wheel to quick search with wheel and click switching
++ Keeps the smooth wheel scrolling
++ Keeps custom app search folders
++ Auto-update only checks this repository's releases
+```
+
 ## v5.13.3.8
 
 ## 更新内容
