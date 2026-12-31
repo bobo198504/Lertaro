@@ -81,6 +81,7 @@ internal static class UserSettingsPersistence
         {
             var settings = JsonSerializer.Deserialize<UserSettings>(json);
             if (settings?.DisabledPluginAssemblies is null) return null;
+            settings.DisabledPluginComponents ??= [];
             LegacyPluginSettingsMigration.ReadLegacy(json, settings);
             NormalizeHotkeys(settings);
             settings.UiFontFamilies = UiFontSettings.Normalize(settings.UiFontFamilies);

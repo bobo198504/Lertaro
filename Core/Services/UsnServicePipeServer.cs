@@ -187,9 +187,10 @@ public sealed class UsnServicePipeServer : IDisposable
 
     internal static async Task HandleStopRequestAsync(NamedPipeServerStream pipe, Action? stopService, CancellationToken token)
     {
-        // Clean exit is available to every genuine App, including standard accounts. SCM STOP remains
-        // restricted; no arbitrary PID/path is accepted and no UAC round trip is needed.
-        if (stopService == null || !PipeClientIdentity.IsAuthorizedApp(pipe))
+        // Recheck at the service boundary even for clients with an older or stale menu.
+        if (stopService == null || !PipeClientIdentity.IsAuthorizedApp(pipe) ||
+            !PipeClientIdentity.TryGetClientProcessId(pipe, out var callerPid) ||
+            !SearchServiceManagementExtensions.IsOnlyAppProcess(callerPid))
         {
             await PipeResponseBinarySerializer.WriteErrorAsync(pipe, "Unauthorized caller or shutdown unavailable.", token);
             return;
@@ -245,7 +246,7 @@ public sealed class UsnServicePipeServer : IDisposable
         }
     }
 
-    private static Task WriteControlResponseAsync(Stream stream, PipeResponse response, CancellationToken token) => response.Kind switch
+    internal static Task WriteControlResponseAsync(Stream stream, PipeResponse response, CancellationToken token) => response.Kind switch
     {
         PipeResponseKind.Ok => PipeResponseBinarySerializer.WriteOkAsync(stream, token),
         PipeResponseKind.Error => PipeResponseBinarySerializer.WriteErrorAsync(stream, response.Message, token),
@@ -254,8 +255,7 @@ public sealed class UsnServicePipeServer : IDisposable
         PipeResponseKind.FileMetadata => PipeResponseBinarySerializer.WriteFileMetadataAsync(stream, response.FileMetadata ?? new Dictionary<string, FileMetadataEntry>(), token),
         PipeResponseKind.RecentFiles => RecentFilesResponseCodec.WriteRecentFilesAsync(stream, response.RecentFiles ?? new List<SearchResult>(), token),
         PipeResponseKind.HookLaunched => PipeResponseBinarySerializer.WriteHookLaunchAsync(stream, response.Pid, token),
-        PipeResponseKind.SpaceEntries => PipeResponseBinarySerializer.WriteSpaceEntriesAsync(stream, response.SpaceEntries ?? Array.Empty<IndexV2.Space.SpaceIndexEntry>(), token),
-        PipeResponseKind.ServiceLog => PipeResponseBinarySerializer.WriteAsync(stream, response, token),
+        PipeResponseKind.SpaceEntries or PipeResponseKind.ServiceLog => PipeResponseBinarySerializer.WriteAsync(stream, response, token),
         _ => PipeResponseBinarySerializer.WriteErrorAsync(stream, "Unknown response kind", token)
     };
 

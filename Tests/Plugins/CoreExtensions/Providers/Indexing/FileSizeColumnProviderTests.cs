@@ -14,6 +14,7 @@ public sealed class FileSizeColumnProviderTests
         public bool IsDir { get; init; }
         public bool IsApplication { get; init; }
         public FileMetadata Metadata { get; init; }
+        public long? AllocatedSize { get; init; }
     }
 
     private static readonly FileSizeColumnProvider Provider = new();
@@ -23,7 +24,7 @@ public sealed class FileSizeColumnProviderTests
     {
         var ids = Provider.GetColumns().Select(c => c.ColumnId).ToList();
 
-        CollectionAssert.AreEquivalent(new[] { "FileSize", "Extension" }, ids);
+        CollectionAssert.AreEquivalent(new[] { "FileSize", "SizeOnDisk", "Extension" }, ids);
     }
 
     [TestMethod]

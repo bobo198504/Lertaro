@@ -26,6 +26,9 @@ namespace Lertaro.Core.Services.HookLaunch;
 /// </remarks>
 public static class SessionProcessLauncher
 {
+    // Stable prefix of the refusal returned by existing services over the error frame.
+    internal const string ElevationRefused = "The session's user is not an administrator, so an elevated launch was refused";
+
     /// <param name="detachFromConsole">
     /// True for a child that never touches a terminal (the hook). False gives it a console with no window
     /// instead, which is what a batch script needs: <c>timeout</c> and the like refuse to run when no
@@ -67,7 +70,7 @@ public static class SessionProcessLauncher
                     case ElevatedToken.OwnTokenIsElevated:
                         break; // UAC disabled but genuinely an admin account
                     default:
-                        error = $"The session's user is not an administrator, so an elevated launch was refused (session {sessionId}).";
+                        error = $"{ElevationRefused} (session {sessionId}).";
                         return false;
                 }
             }

@@ -63,6 +63,7 @@ ArchitecturesInstallIn64BitMode={#SetupArchitectures}
 SetupArchitecture=x64
 #endif
 PrivilegesRequired=admin
+ChangesEnvironment=yes
 VersionInfoVersion={#AppVersion4}
 VersionInfoTextVersion={#AppVersion}
 ; Automatically check and close running instances of the App (and the lff CLI companion, which sits

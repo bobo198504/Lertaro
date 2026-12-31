@@ -6,6 +6,20 @@ namespace Lertaro.Core.Tests.IndexV2.Search;
 public sealed class QueryPageCacheTests
 {
     [TestMethod]
+    public void Clone_CopiesAllocatedSize()
+    {
+        var source = new SearchResult
+        {
+            Name = "a.bin",
+            Path = @"C:\cache\a.bin",
+            Drive = "C",
+            AllocatedSize = 8192,
+        };
+
+        Assert.AreEqual(8192L, QueryPageCache.Clone(source).AllocatedSize);
+    }
+
+    [TestMethod]
     public void RetainSingleCharacterPages_KeepsWarmPagesAndDropsOtherQueries()
     {
         var cache = new QueryPageCache();

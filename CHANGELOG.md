@@ -5,6 +5,66 @@
 符号：* 核心功能　+ 小功能添加　# 修复。只写"改了什么"。
 -->
 
+## v5.15.4.1
+
+## 更新内容
+
+上游：
+```
+# 修复退出、重启或睡眠恢复后服务钩子偶发没有正常启动
+# 优化中文输入法候选阶段的搜索框预览
+# 修复内联搜索结果滚动后的显示条数
+# 优化设置搜索长列表的流畅度
+# 修复资源管理器多个标签页的文件夹识别
+# 修复安装程序修改 PATH 后没有及时通知系统
++ 支持查看文件占用空间，并可在空间分析中切换
++ 支持 Arke 的快速导航、收藏、命令和结果操作
+```
+
+本fork：
+```
+# 优化开机和睡眠恢复后的搜索流畅度
+# 修复开机偶尔出现常驻内联搜索框
+# 将图片型 PDF 的无文字提取结果从警告降为普通记录
+# 修复 Arke 快速跳转默认落到固定标签
++ 右键类型文字可展开类型转盘，滚轮或点击即可切换
++ 保留鼠标平滑滚动
++ 保留自定义应用搜索目录
++ 文件对话框不自动弹出内联搜索卡片
++ 不提供快速启动面板
++ 不提供快速面板
++ 自动更新只检查本仓库的发行
+```
+
+## What's changed
+
+Upstream:
+```
+# Keeps the service hook startup reliable after exit, restart, or sleep resume
+# Improves search-box previews while an IME candidate is being composed
+# Fixes inline search result limits after scrolling
+# Improves Settings search responsiveness for long lists
+# Recognizes every Explorer tab when collecting open folders
+# Notifies Windows promptly after the installer changes PATH
++ Shows Size on disk for indexed files and lets Space Analyzer switch to it
++ Adds Arke quick navigation, favorites, commands, and result actions
+```
+
+This fork:
+```
+# Improves search responsiveness after startup and sleep resume
+# Fixes an occasional embedded search box left visible after startup
+# Treats image-only PDFs without extractable text as ordinary information instead of warnings
+# Fixes Quick Switch in Arke landing on a fixed tab
++ Adds a type wheel to quick search with wheel and click switching
++ Keeps the smooth wheel scrolling
++ Keeps custom app search folders
++ Does not open inline search automatically in file dialogs
++ Does not provide the Quick Launch panel
++ Does not provide the Quick Panel
++ Auto-update only checks this repository's releases
+```
+
 ## v5.14.9.1
 
 ## 更新内容

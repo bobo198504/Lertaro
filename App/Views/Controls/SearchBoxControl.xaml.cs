@@ -184,6 +184,7 @@ public partial class SearchBoxControl : UserControl
     public SearchBoxControl()
     {
         InitializeComponent();
+        Composition = new SearchBoxComposition(this);
         SizeChanged += SearchBoxControl_SizeChanged;
         DataObject.AddPastingHandler(TxtSearch, SearchBoxPasteHandler.Handle);
     }
@@ -216,6 +217,7 @@ public partial class SearchBoxControl : UserControl
         // Each window chooses its icon size; XAML caps it to the available row height.
     }
 
+    internal SearchBoxComposition Composition { get; }
     public TextBox SearchTextBox => TxtSearch;
     public TextBlock PlaceholderTextBlock => TxtPlaceholder;
     public TextBlock CategoryTextBlock => TxtCategoryCurrent;
@@ -424,7 +426,6 @@ public partial class SearchBoxControl : UserControl
         set => SetValue(IsIconDraggableProperty, value);
     }
 
-    // SearchText DependencyProperty
     public static readonly DependencyProperty SearchTextProperty = DependencyProperty.Register(
         nameof(SearchText), typeof(string), typeof(SearchBoxControl),
         new FrameworkPropertyMetadata(string.Empty, FrameworkPropertyMetadataOptions.BindsTwoWayByDefault));
@@ -446,7 +447,6 @@ public partial class SearchBoxControl : UserControl
         set => SetValue(IsIconOnLeftProperty, value);
     }
 
-    // IsInActionsMode DependencyProperty
     public static readonly DependencyProperty IsInActionsModeProperty = DependencyProperty.Register(
         nameof(IsInActionsMode), typeof(bool), typeof(SearchBoxControl),
         new PropertyMetadata(false, (d, _) => ((SearchBoxControl)d).UpdateCategoryTextVisibility()));

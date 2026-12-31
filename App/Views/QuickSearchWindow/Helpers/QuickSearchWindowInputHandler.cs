@@ -48,6 +48,8 @@ public class QuickSearchWindowInputHandler
 
     public void HandleWindowPreviewKeyDown(KeyEventArgs e)
     {
+        if (_window.SearchBox.Composition.OwnsKey(e.Key, Keyboard.Modifiers)) return;
+
         // The category wheel is cycled by Tab / Shift+Tab even before a query exists. This has to run BEFORE
         // HandleCommonSearchKeys because that method claims bare Tab unconditionally.
         //

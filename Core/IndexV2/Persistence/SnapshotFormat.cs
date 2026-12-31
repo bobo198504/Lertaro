@@ -13,6 +13,7 @@ internal enum SnapshotSection
     // hot path can match them with zero decode (FzfBytePattern). Baked at write time instead of
     // re-probing per candidate per query.
     UniqueAsciiBits,
+    AllocatedSizes,
 }
 
 // Single source of truth for the V2 snapshot layout: one memory-mappable file whose columnar
@@ -42,7 +43,9 @@ internal static class SnapshotFormat
     // each name, so a half-width query can pass the prefilter for a full-width name. A v13 mask only
     // admitted the raw characters; without a rebuild those names would be rejected before the folded
     // matcher ran. Old snapshots are rejected at open and rebuilt by the existing stale-snapshot path.
-    public const int Version = 16;
+    // Bumped 14 -> 16 in the fork: preserve its newer mask and section layout changes.
+    // Bumped 16 -> 17: append file allocation and recursive directory allocation in one column.
+    public const int Version = 17;
     public const int SectionAlignment = 16;
 
     internal sealed class Meta
@@ -193,6 +196,7 @@ internal static class SnapshotFormat
             4L * meta.OrphanCount,         // OrphanRows
             16L * meta.OrphanCount,        // OrphanFrns
             8L * (((long)meta.UniqueCount + 63) / 64), // UniqueAsciiBits
+            8L * meta.RowCount,             // AllocatedSizes
         };
 
         var offsets = new long[sizes.Length];

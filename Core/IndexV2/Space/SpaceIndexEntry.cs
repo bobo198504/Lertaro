@@ -6,7 +6,11 @@ public readonly record struct SpaceIndexEntry(
     string Name,
     long Size,
     bool IsDirectory,
-    bool IsHardLinkDuplicate);
+    bool IsHardLinkDuplicate)
+{
+    public bool IsPartial { get; init; }
+    public bool IsSizeOnDisk { get; init; }
+}
 
 /// <summary>
 /// Which children a space query wants. Applied inside the index walk, not after it: a row that is
@@ -35,4 +39,5 @@ public enum SpaceEntryFilters : byte
     SkipPathMaterialization = 16,
     // A size lookup maps names to values and does not consume presentation order.
     SkipSort = 32,
+    SizeOnDisk = 64,
 }

@@ -10,6 +10,24 @@ public sealed class SearchResultsReconcilerTests
         new() { FullPath = path, Name = name, ResultKind = kind, SearchQuery = query };
 
     [TestMethod]
+    [DataRow(null, 4096L)]
+    [DataRow(4096L, 8192L)]
+    public void Replace_AllocationOnlyChangeRefreshesTheColumn(long? before, long after)
+    {
+        static AppSearchResult Row(long? size) => AppSearchResult.FromIndexResult(
+            new Core.SearchResult
+            {
+                Name = "sparse.bin", Path = @"X:\sparse.bin", Drive = "X", AllocatedSize = size,
+                Metadata = new(4194304, default, default, default)
+            }, "sparse", 0, false, null);
+        var rows = new ObservableRangeCollection<AppSearchResult> { Row(before) };
+
+        SearchResultsReconciler.Replace(rows, [Row(after)], rows[0], _ => { });
+
+        Assert.AreEqual(after, rows[0].AllocatedSize);
+    }
+
+    [TestMethod]
     public void Replace_UpdatesCollectionToNewResults()
     {
         var results = new ObservableRangeCollection<AppSearchResult> { Result(@"C:\a") };

@@ -51,6 +51,7 @@ internal static class SearchResultsReconciler
         string.Equals(a.Name, b.Name, StringComparison.Ordinal) &&
         string.Equals(a.ResultKind, b.ResultKind, StringComparison.Ordinal) &&
         a.IsDir == b.IsDir &&
+        a.AllocatedSize == b.AllocatedSize &&
         a.Metadata.Equals(b.Metadata);
 
     /// <summary>

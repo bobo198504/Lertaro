@@ -28,8 +28,7 @@ public static class UsnIndexerExtensions
     // a batch with nowhere to go must never be stamped as applied, or the next cold start replays from
     // past it and the changes it described are lost for good. True means "applied", NOT "every record
     // matched a row" -- an unmatched removal is reported separately below.
-    // `origin` decides how much the batch may spend (see UsnApplyOrigin): a replay skips the per-record
-    // re-stat and the per-batch notification fan-out a live stream needs.
+    // Replay coalesces notifications. Both paths refresh allocation for surviving changed files.
     public static bool ApplyUsnRecord(this UsnIndexer indexer, string drive, ParsedUsnRecord record)
         => indexer.ApplyUsnRecords(drive, new[] { record });
 
@@ -40,6 +39,7 @@ public static class UsnIndexerExtensions
         var isReplay = origin == UsnApplyOrigin.Replay;
 
         LiveIndex? live;
+        UsnIndexer.DriveRuntimeMetadata? metadata;
         lock (indexer.LockObj)
         {
             if (!indexer._recordIndexes.TryGetValue(drive, out live))
@@ -53,11 +53,12 @@ public static class UsnIndexerExtensions
                 Logger.Log($"[UsnIndexer] Dropped {records.Count} USN record(s) for drive {drive}: no live index ({(rebuildOwnsDrive ? "a rebuild owns this drive" : "the drive is unloaded")}); its journal watermark is pinned so the next cold start replays them.", LogLevel.Warn);
                 return false;
             }
+            indexer._driveMetadata.TryGetValue(drive, out metadata);
         }
 
         var namePool = new FileRecordNamePool();
         var pendingMetadataFrns = new HashSet<UInt128>();
-        var hardLinks = new List<ParsedUsnRecord>();
+        var hasLinkChanges = false;
         // Removal records that matched no link the index held. Benign when a cold-start catch-up replays
         // a delete this session already applied (which idle compaction deliberately allows, see
         // UsnIndexerDurabilityExtensions.CompactIdleDeltas), but otherwise exactly how a stale row is
@@ -80,10 +81,7 @@ public static class UsnIndexerExtensions
                 var parentFrn = record.ParentFileReferenceNumber;
                 var linkName = namePool.Get(record.FileName);
                 var linkFlags = FileRecordFlagsHelper.FromAttributes((FileAttributes)record.FileAttributes);
-                // Only a record that actually introduced a link needs a stat below. During a replay this
-                // is what separates the handful of genuinely new objects from the thousands of records
-                // that merely re-describe rows the scan already recorded with real metadata.
-                var addedLink = false;
+                var skipLinkStat = false;
                 if ((record.Reason & DirectoryChangeReasons) != 0)
                 {
                     changedParentFrns.Add(parentFrn);
@@ -91,10 +89,9 @@ public static class UsnIndexerExtensions
                         changedParentFrns.Add(frn);
                 }
 
-                if ((record.Reason & Win32Api.USN_REASON_HARD_LINK_CHANGE) != 0
-                    && (record.Reason & (Win32Api.USN_REASON_FILE_CREATE | Win32Api.USN_REASON_FILE_DELETE)) == 0)
+                if (UsnHardLinkReconciler.IsLinkChange(record))
                 {
-                    hardLinks.Add(record);
+                    hasLinkChanges = true;
                 }
                 else if ((record.Reason & Win32Api.USN_REASON_RENAME_OLD_NAME) != 0)
                 {
@@ -110,21 +107,20 @@ public static class UsnIndexerExtensions
                 }
                 else if ((record.Reason & (Win32Api.USN_REASON_FILE_CREATE | Win32Api.USN_REASON_RENAME_NEW_NAME)) != 0)
                 {
-                    addedLink = DeltaLinkOps.AddLink(delta, frn, parentFrn, linkName, linkFlags);
+                    var addedLink = DeltaLinkOps.AddLink(delta, frn, parentFrn, linkName, linkFlags);
+                    // A pinned checkpoint can replay a link already compacted with unknown allocation.
+                    skipLinkStat = isReplay && !addedLink &&
+                        (record.IsDirectory || !snapshot.FileSystemType.Equals("NTFS", StringComparison.OrdinalIgnoreCase)
+                            || (delta.TryFindBaseRow(frn, out var row) && delta.AllocatedSizeOf(row) >= 0));
                 }
 
-                // Unlike name-index changes, Size/timestamps are never carried by the USN record itself
-                // (USN_RECORD has no such fields), so any of these reasons -- including a plain create --
-                // needs an actual re-stat. Just collect which FRNs need it here; the actual I/O happens
-                // after this call returns. A replay only pays for the links it introduced: re-statting
-                // what the scan just recorded is pure I/O, while skipping a genuinely new file would
-                // leave its Size/timestamps at zero, which GetRecentFiles reads as "created at the Unix
-                // epoch" and filters out of every age-windowed query.
-                if ((record.Reason & MetadataRefreshReasons) != 0 && (record.Reason & Win32Api.USN_REASON_FILE_DELETE) == 0
-                    && (!isReplay || addedLink))
-                {
+                // Replay includes allocation-only changes to files already in the snapshot.
+                // Keep topology ordered, then stat each surviving identity once per batch.
+                var refreshReasons = skipLinkStat
+                    ? MetadataRefreshReasons & ~(Win32Api.USN_REASON_FILE_CREATE | Win32Api.USN_REASON_RENAME_NEW_NAME)
+                    : MetadataRefreshReasons;
+                if ((record.Reason & refreshReasons) != 0 && (record.Reason & Win32Api.USN_REASON_FILE_DELETE) == 0)
                     pendingMetadataFrns.Add(frn);
-                }
                 if ((record.Reason & AttributeRefreshReasons) != 0 && (record.Reason & Win32Api.USN_REASON_FILE_DELETE) == 0)
                     DeltaLinkOps.UpdateFlags(delta, frn, linkFlags);
             }
@@ -134,12 +130,17 @@ public static class UsnIndexerExtensions
             Logger.Log($"[UsnIndexer] {drive}: {unmatchedRemovals} of {records.Count} USN removal record(s) matched no indexed link (harmless for a replayed delete; otherwise the rows they named stay visible until a rebuild)",
                 isReplay ? LogLevel.Debug : LogLevel.Warn);
 
-        UsnHardLinkReconciler.Apply(live, hardLinks);
-        // Child changes also update parent directory metadata without a separate parent USN record. A
-        // replay skips that just like it skips the per-record stats: every parent it names is a row the
-        // scan behind it already recorded.
+        var unresolved = metadata?.UnresolvedLinks ?? [];
+        var retryLinks = false;
+        if (hasLinkChanges || unresolved.Length != 0)
+            (unresolved, retryLinks) = UsnHardLinkReconciler.Apply(live, records, pendingMetadataFrns, unresolved);
+        // Catch-up only needs the changed files themselves. Parent directories have no stream allocation.
         if (!isReplay)
             pendingMetadataFrns.UnionWith(changedParentFrns);
+
+        // Refresh outside locks before publishing. Otherwise an observer can cache the old
+        // allocation under the new directory revision, including after a same-EOF rewrite.
+        var metadataResolved = pendingMetadataFrns.Count == 0 || UsnMetadataReader.Refresh(live, pendingMetadataFrns);
 
         // Resolved before taking LockObj, never inside it: reading a path takes the LiveIndex's own
         // lock, and taking the two in this order here and the other order anywhere else is a deadlock.
@@ -151,6 +152,12 @@ public static class UsnIndexerExtensions
 
         lock (indexer.LockObj)
         {
+            if (metadata != null)
+            {
+                metadata.UnresolvedLinks = unresolved;
+                if (!metadataResolved || retryLinks)
+                    metadata.JournalWatermarkPinned = true;
+            }
             indexer.UpdateTotalsFromRuntime();
             indexer.UpdateDriveCounts(drive);
         }
@@ -161,12 +168,6 @@ public static class UsnIndexerExtensions
             indexer.RaiseDirectoriesChanged(drive, changedDirectories);
             SearchCoordinator.ClearCaches();
         }
-
-        // Stat outside any lock: a write-heavy burst (build, bulk copy) can touch hundreds of distinct
-        // files in one 64KB journal buffer, and holding a lock for that many disk stats would serialize
-        // this drive's searches/updates behind the whole batch.
-        if (pendingMetadataFrns.Count > 0)
-            UsnMetadataReader.Refresh(live, pendingMetadataFrns);
 
         indexer.PublishStatusChanged();
         return true;

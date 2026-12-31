@@ -162,6 +162,20 @@ internal sealed class QueryPageCache
             EvictOldestLocked();
     }
 
+    internal static SearchResult Clone(SearchResult source) => new()
+    {
+        Name = source.Name,
+        Path = source.Path,
+        IsDir = source.IsDir,
+        Drive = source.Drive,
+        Attributes = source.Attributes,
+        RankSortKey = source.RankSortKey,
+        RankScore = source.RankScore,
+        RankFlags = source.RankFlags,
+        HistoryScoreX100 = source.HistoryScoreX100,
+        Metadata = source.Metadata,
+        AllocatedSize = source.AllocatedSize,
+    };
     private void EvictOldestLocked()
     {
         string? oldestKey = null;
